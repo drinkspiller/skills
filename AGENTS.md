@@ -25,9 +25,13 @@
         unless asked.
     -   **AVOID superlatives** (*brilliant*, *pristine*, *perfectly*, etc.).
     -   Format clickable links with the `file://` scheme and file basenames
-        (`[server.go](file:///path/to/server.go#L42)`), or
-        `<parent-folder>/<filename>` when files share generic names like
-        `SKILL.md`, `README.md`, or `index.ts`.
+        (`[server.go](file:///path/to/server.go#L42)`). Because the CLI
+        renderer replaces `[label](file:///.../SKILL.md)` with the URI's
+        basename (`SKILL.md`), for generic filenames (`SKILL.md`, `README.md`,
+        `index.ts`) always link the parent directory
+        (`[skyebotbench](file:///path/to/skyebotbench)`) or prefix the parent
+        directory outside the link
+        (`` `skyebotbench` ([SKILL.md](file:///path/to/skyebotbench/SKILL.md)) ``).
     -   Don't run tests before making changes; batch independent read/search
         calls in parallel.
 4.  **Progress Bar Updates**:
