@@ -24,8 +24,9 @@ Determine what the user wants to zoom out from:
         the most recent *substantive domain deliverable* (a code proposal,
         architecture plan, error diagnosis, or design debate).
     -   **Skip Operational Noise**: Never zoom out on intermediate progress
-        updates, tool execution notices (e.g., `task finished with exit code
-        0`), `ask_question` option lists, or raw command status.
+        updates, tool execution notices (e.g.,
+        `task finished with exit code 0`), `ask_question` option lists, or raw
+        command status.
 -   **Cold-Start Fallback (Turn 0 / Empty Context)**: If invoked in a fresh
     session with no target and no preceding discussion, do not hallucinate a
     topic. Ask a single concise sentence offering 2–3 common scopes: *"What
@@ -46,13 +47,10 @@ Deliver:
 
 1.  **The 10,000-Foot Purpose**: State in 1–2 plain sentences what this
     component exists to do and what breaks if it disappears.
-2.  **System Boundaries & Call Topology**: Render a compact ASCII flow diagram
-    ($\le 5$ nodes, $\le 4$ vertical lines) showing how control or data moves
-    across boundaries:
-
-    ```text
-    [Upstream Callers / Triggers] ──► [Target Component] ──► [Downstream State / Storage]
-    ```
+2.  **System Boundaries & Call Topology**: Describe in 2–3 concise plain-English
+    bullets how control or data moves across boundaries (upstream callers,
+    target component, downstream state/storage), without any fenced `text` ASCII
+    flow diagram.
 3.  **Domain Vocabulary Alignment**: Map internal identifiers to ubiquitous
     domain terms (`terms.md` or domain glossary) so code names connect to
     real-world concepts.
@@ -67,12 +65,9 @@ Strip away domain jargon, acronyms, and multi-layered caveats. Deliver:
 1.  **Bottom Line Up Front (Plain English)**: A direct, 1–2 sentence translation
     of the concept, strategy, or previous response section—written so a
     colleague stepping into the room immediately grasps the core point.
-2.  **Mental Model Flow**: Render a compact ASCII flow showing the logical
-    progression:
-
-    ```text
-    [Problem Trigger / Friction] ──► [Core Decision / Lever] ──► [Desired Outcome]
-    ```
+2.  **Mental Model Progression**: State in 1–2 plain-English sentences how the
+    problem trigger leads through the core decision/lever to the desired outcome
+    (no fenced `text` ASCII flow diagram).
 3.  **The 3-Pillar Breakdown**:
 
     -   **The Problem / Goal**: What friction, risk, or objective is driving
@@ -89,13 +84,13 @@ strategy (e.g., database migrations, auth policy refactors). Deliver:
 
 1.  **Combined BLUF**: 1–2 sentences explaining how the technical refactor
     serves the overarching strategy.
-2.  **Dual-Track ASCII**: A compact 2-line diagram linking technical boundaries
-    to business flow:
-
-    ```text
-    Technical: [Legacy Client] ──► [Adapter / Boundary] ──► [Modern Backend]
-    Strategic: [Friction Point] ──► [Migration Lever]   ──► [Target State]
-    ```
+2.  **Technical vs. Strategic Alignment**: Use two concise bold-lead-in lines
+    linking technical boundaries to business flow (no fenced `text` ASCII flow
+    diagram):
+    -   **Technical:** How the legacy/current boundary routes into the target
+        component.
+    -   **Strategic:** How the friction point resolves via the migration lever
+        into the target state.
 3.  **The 3-Pillars + Ignorable Details**: The 3 strategic pillars followed by 2
     implementation details that can be ignored for now.
 
@@ -122,10 +117,15 @@ active task:
     engineer who wants altitude and clarity, not condescending analogies (avoid
     *"Imagine a database is like a busy restaurant kitchen..."*). Describe real
     causality in concrete everyday words.
+-   **Behavior-First Plain Language**: Lead with what the user or system visibly
+    does in plain English; keep internal symbol, RPC, or flag names out of
+    headlines and option labels (place them in parentheticals or ignorable
+    details only when needed for disambiguation).
 -   **Zero Circular Jargon**: Never define or explain a complex term using the
     exact same technical terms that prompted the user to zoom out.
 -   **Strict Bounding & Scannability**:
     -   Total response text must remain under **350 words**.
-    -   ASCII diagrams must remain under **6 lines** and **5 nodes**.
+    -   Never render fenced `text` ASCII flow diagram blocks; express flow and
+        boundaries in plain-English prose or concise bold-lead-in bullets.
     -   Use bold lead-ins for every section so the entire response can be
         scanned in under 15 seconds.
