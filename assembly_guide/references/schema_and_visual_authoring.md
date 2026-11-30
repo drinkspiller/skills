@@ -188,7 +188,24 @@ feature across responsive desktop, mobile, zoom lightbox, and print PDF views.
     than covering half the board with an axis-aligned box. Keep `rect` boxes
     clear of right-hand diagram text labels.
 *   **`arrow`**: `{"shape": "arrow", "color": "cyan", "x1": 30, "y1": 70, "x2":
-    48, "y2": 45}` (tail at `x1,y1` pointing to tip at `x2,y2`).
+    48, "y2": 45}` (tail at `x1,y1` pointing to tip at `x2,y2`). For sliding,
+    alignment, or belt-tensioning actions, project `(x1,y1) -> (x2,y2)` from the
+    transformed world-frame CAD slot or guide-rail axis rather than verbal
+    intent. If the CAD slot axis deviates by `> 15°` from the mechanical line of
+    action or mating walls/bores prevent travel, halt and report the CAD defect
+    instead of authoring a contradictory arrow. Every marker tip must land on a
+    **visible surface of its actual target**—never on an opaque wall, rim, or
+    skirt covering a recessed fastener (`G-OCCLUDED-TARGET` flags spatial
+    markers whose image caption admits the target is *"hidden under/behind"* or
+    *"occluded by"* without a ghosted, X-ray, or cutaway view). If a two-stage
+    fastener started loose on the bench cannot be reached by a driver once
+    seated, halt and report the CAD deadlock instead of inventing an angled
+    driver instruction.
+*   **`path`**: `{"shape": "path", "color": "red", "points": [[62, 30], [70,
+    44], [44, 72], [22, 64]]}` (polyline with an arrowhead at the last point).
+    Use it for every cable route, belt wrap, or other start-to-end route a
+    bullet describes (`G-ROUTING-VISUAL`); a plain `arrow` is enough only for a
+    straight run.
 *   **`arc`**: `{"shape": "arc", "color": "green", "x": 62, "y": 48, "r": 14,
     "start_deg": -40, "end_deg": 150, "direction": "ccw"}` (draws a curved
     rotational arrow around center `x,y` with arrowhead at the `"cw"` or `"ccw"`
@@ -197,6 +214,60 @@ feature across responsive desktop, mobile, zoom lightbox, and print PDF views.
     "target_y": 55, "x": 22, "y": 26, "r": 18, "zoom": 2.4}` (renders a circular
     magnified inset at `x,y` magnifying `target_x,target_y` when `"src"` or
     `"svg"` is present, connected by a leader line).
+
+### Overlay Labels (`"labels"`)
+
+`{"text": "3. Pulley: wide base down", "x": 74, "y": 30, "ax": 52, "ay": 46}`
+places a label box centered at `x,y` (`0..100` frame coordinates) with a leader
+line to the feature at `ax,ay`. The renderer draws an opaque white box with
+padding and a thin border, and shifts any box that reaches into the 5% edge
+margin back inside the frame. Lint fails a marker that crosses a label
+(`G-LABEL-OVERLAP`) and warns on labels in the edge margin (`G-LABEL-EDGE`),
+overlapping labels, or labels over 40 characters (`G-LABEL-CROWDING`).
+
+*   Put labels in empty background beside the part, on the side away from the
+    arrow's approach, and run the leader line to the feature.
+*   Start an arrow outside the part and end its tip on the part edge, not on a
+    label.
+*   Prefer numbered labels (`1`, `2`, `3`) that match a numbered bullet when
+    space is tight.
+
+### Direction, Orientation, and Step-State Fields
+
+*   **Step `"installs"`** (optional list of part ids): parts first installed in
+    this step. Image **`"shows"`** (optional list of part ids): parts visible in
+    that render. A render must never show a part whose `installs` step comes
+    later (`G-FUTURE-PARTS`); reusing one render across steps that do different
+    things is flagged (`G-VISUAL-REUSE`).
+*   **Image `"view_badge"`** (string): a short pill drawn on the visual's corner
+    that tells the builder how the part is held, e.g. *"Bottom view: base
+    flipped over"*. Required whenever a bullet says upward, from underneath, or
+    flip (`G-DIRECTION-VISUAL`). Pair it with the fasteners rendered **on their
+    axes below the holes** and an `arrow` in the bullet's color.
+*   **Image `"up_axis"`** (`{"x": 88, "y": 80, "angle": -90}`): draws an **UP**
+    arrow on a side-profile render. Required for parts listed in the top-level
+    **`"orientation_cues"`** map (`G-ORIENTATION-CUE`): `{"turret_spindle":
+    {"up": "plain smooth end", "down": "wide toothed pulley end", "why": "the
+    pulley must line up with the servo pulley"}}`. List only parts that look
+    symmetric but are not.
+
+```json
+{
+  "title": "Fasten the servo from underneath",
+  "section": "Turret",
+  "installs": ["m2x16_servo_bottom"],
+  "images": [{
+    "src": "renders/base_flipped_screws.png",
+    "shows": ["base_shell", "m2x16_servo_bottom"],
+    "view_badge": "Bottom view: base flipped over",
+    "markers": [{"shape": "arrow", "color": "red", "x1": 50, "y1": 88, "x2": 50, "y2": 62}]
+  }],
+  "bullets": [
+    {"type": "action", "color": "red", "fastener_count": 4,
+     "text": "**Flip the base over** and thread four **M2x16** screws up through the recessed holes into the servo. Leave each half a turn loose so the servo can slide later."}
+  ]
+}
+```
 
 ## 4. Visual Sources When Photos Are Not Provided
 
@@ -219,6 +290,14 @@ Every image object in `"images"` must provide **one** of four visual sources
         empty holes, and hex key sizes) and (b) an **Assembled In-Context
         (ghosted) 3D render** (surrounding housing/deck rendered
         semi-transparent so internal belt/gear engagement is visible).
+    *   **Slotted Adjustment & Asymmetric-Part Views**: When a step tensions a
+        belt or slides a component in slotted holes, include an unoccluded
+        **top-down 3D render** so slot orientation and travel direction are
+        directly visible rather than hidden under a ghosted 3/4 view. When a
+        part has an axially asymmetric feature (such as a downward hard-stop
+        post or a single-flanged spindle/pulley), include a **side or exploded
+        profile 3D render** and state the UP/DOWN orientation explicitly in the
+        action bullet.
 2.  **`"tool_lineup"` (Declarative Step-2 Hand-Tool Staging Card)**: Draws a
     neutral, full-width hand-tool silhouette lineup with labels sized to fit
     each slot. Staging steps use black bullets; add at most one neutral `black`

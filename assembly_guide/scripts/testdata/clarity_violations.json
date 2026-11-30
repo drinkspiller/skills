@@ -1,0 +1,234 @@
+{
+  "title": "Clarity lint fixture (each new code fires once)",
+  "archetype": "assembly",
+  "parts": [
+    {
+      "name": "Hardware",
+      "qty": "4x M2x6, 4x M2x8, 2x M3x12, 1x M3 nut, 2x M3 washers"
+    },
+    {
+      "name": "M3x20 socket cap screw",
+      "qty": "1x"
+    }
+  ],
+  "orientation_cues": {
+    "spindle": {
+      "up": "plain end",
+      "down": "toothed pulley end",
+      "why": "pulley lines up with the motor pulley"
+    }
+  },
+  "steps": [
+    {
+      "number": 1,
+      "title": "Overloaded step",
+      "section": "Servo",
+      "images": [
+        {
+          "src": "a.png",
+          "markers": [
+            {
+              "shape": "circle",
+              "color": "red",
+              "x": 20,
+              "y": 20,
+              "r": 3
+            }
+          ]
+        },
+        {
+          "src": "b.png",
+          "markers": [
+            {
+              "shape": "circle",
+              "color": "blue",
+              "x": 40,
+              "y": 40,
+              "r": 3
+            }
+          ]
+        }
+      ],
+      "bullets": [
+        {
+          "type": "action",
+          "color": "red",
+          "text": "Seat the servo in the deck."
+        },
+        {
+          "type": "action",
+          "color": "blue",
+          "text": "Press the horn onto the shaft."
+        },
+        {
+          "type": "action",
+          "color": "green",
+          "text": "Place the hub plate on the horn."
+        },
+        {
+          "type": "action",
+          "color": "orange",
+          "text": "Seat the pulley over the screw heads."
+        },
+        {
+          "type": "action",
+          "color": "black",
+          "text": "Add four M2 hex spacers."
+        }
+      ]
+    },
+    {
+      "number": 2,
+      "title": "Route and flip",
+      "section": "Wiring",
+      "installs": [
+        "belt"
+      ],
+      "images": [
+        {
+          "src": "c.png",
+          "shows": [
+            "spindle"
+          ],
+          "markers": [
+            {
+              "shape": "circle",
+              "color": "red",
+              "x": 50,
+              "y": 50,
+              "r": 3
+            }
+          ]
+        }
+      ],
+      "bullets": [
+        {
+          "type": "action",
+          "color": "black",
+          "text": "Route the USB cable out the rear opening to the adapter."
+        },
+        {
+          "type": "action",
+          "color": "red",
+          "text": "Thread the M2x16 screws upward from underneath into the servo."
+        }
+      ]
+    },
+    {
+      "number": 3,
+      "title": "Spindle",
+      "section": "Turret",
+      "installs": [
+        "spindle"
+      ],
+      "images": [
+        {
+          "src": "c.png",
+          "markers": [
+            {
+              "shape": "path",
+              "color": "red",
+              "points": [
+                [
+                  10,
+                  10
+                ],
+                [
+                  30,
+                  40
+                ],
+                [
+                  60,
+                  50
+                ]
+              ]
+            }
+          ]
+        }
+      ],
+      "bullets": [
+        {
+          "type": "action",
+          "color": "red",
+          "text": "Drop the nut into the -Y nut trap and tighten across the kerf to the 29.84 mm journal; the standoffs stay empty."
+        }
+      ]
+    },
+    {
+      "number": 4,
+      "title": "Label problems",
+      "section": "Turret",
+      "images": [
+        {
+          "src": "lbl.png",
+          "labels": [
+            {
+              "text": "4. M3x12 center (2.5 mm key)",
+              "x": 60,
+              "y": 20,
+              "ax": 50,
+              "ay": 30
+            },
+            {
+              "text": "3. Pulley: wide base down",
+              "x": 96,
+              "y": 50,
+              "ax": 60,
+              "ay": 55
+            },
+            {
+              "text": "This label text is far too long for the frame at page size",
+              "x": 40,
+              "y": 80
+            }
+          ],
+          "markers": [
+            {
+              "shape": "arrow",
+              "color": "red",
+              "x1": 40,
+              "y1": 30,
+              "x2": 70,
+              "y2": 15
+            }
+          ]
+        }
+      ],
+      "bullets": [
+        {
+          "type": "action",
+          "color": "red",
+          "text": "Drive the center screw down into the shaft."
+        }
+      ]
+    },
+    {
+      "number": 5,
+      "title": "Occluded and deferred clamp",
+      "section": "Turret",
+      "images": [
+        {
+          "src": "head_lower.png",
+          "caption": "Head lowered over the spindle; arrow: clamp screw hidden under the cradle rim",
+          "markers": [
+            {
+              "shape": "arrow",
+              "color": "red",
+              "x1": 86,
+              "y1": 27,
+              "x2": 60,
+              "y2": 31
+            }
+          ]
+        }
+      ],
+      "bullets": [
+        {
+          "type": "action",
+          "color": "red",
+          "text": "Thread the M3x20 screw only a few turns, so the ring still slides onto the spindle."
+        }
+      ]
+    }
+  ]
+}

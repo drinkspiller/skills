@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import html
+import itertools
 import json
 import math
 import mimetypes
@@ -93,6 +94,69 @@ CONFUSABLE_PAIRS = (
 # Pairs above are tolerated only when a step genuinely needs this many hues.
 CONFUSABLE_MIN_COLORS = 4
 MAX_MARKER_COLORS_PER_IMAGE = 3
+MAX_ACTIONS_PER_STEP = 4
+LABEL_SAFE_MARGIN_PCT = 5.0  # labels stay this far inside every frame edge
+LABEL_CHAR_W_PX = 6.3  # 11 px label font in the 400 x 300 viewBox
+LABEL_PAD_PX = 5.0
+LABEL_H_PX = 21.0
+LABEL_MAX_CHARS = 40
+AXIS_LABEL_RE = re.compile(
+    r"(?<![\w.])[+-][XYZ]\b|\b[XYZ][- ]axis\b|\b[+-]?[XYZ]"
+    r" (?:side|edge|face|wall)\b"
+)
+JARGON_TERMS = {
+    r"\bsplit kerf\b|\bkerf\b": "the thin slot cut through the part",
+    r"\bcaptive (?:M\d )?nut\b|\bnut trap\b": (
+        "the nut in its pocket or slot (name actual CAD shape; say hex only if"
+        " it stops spinning)"
+    ),
+    r"\b(?:inner|outer) races?\b|\braces\b": (
+        "inner / outer ring of the bearing"
+    ),
+    r"\bcounterbores?\b|\bcounterbored\b": "recessed hole",
+    r"\bjournals?\b": "smooth section of the shaft",
+    r"\bBCD\b|\bbolt circle\b": "the circle of holes",
+    r"\bpreload(?:ing|s)?\b": "press down lightly while tightening",
+}
+DESIGN_PRECISION_RE = re.compile(r"\b\d+\.\d{2,}\s?mm\b")
+HARDWARE_TOKEN_RE = re.compile(
+    r"\bM\d+(?:\.\d)?\s?x\s?\d+\w*|\bhex spacers?\b|\bstandoffs?\b|"
+    r"\bwashers?\b|\bhex nuts?\b|\bM\d nuts?\b|\binserts?\b",
+    re.IGNORECASE,
+)
+ROUTE_RE = re.compile(
+    r"\broute\b|\brouting\b|\bcable\b[^.]{0,40}\b(?:out|through|around|along|under)\b|\bwrap",
+    re.IGNORECASE,
+)
+DIRECTION_RE = re.compile(
+    r"\bupward\b|\bup through\b|\bfrom"
+    r" (?:under|underneath|below)\b|\bflip\b[^.]{0,40}\b(?:over|upside)",
+    re.IGNORECASE,
+)
+OCCLUDED_TARGET_RE = re.compile(
+    r"\b(?:hidden|concealed|occluded|obscured|out of sight)\s+"
+    r"(?:under|underneath|behind|inside|beneath|by)\b",
+    re.IGNORECASE,
+)
+XRAY_VIEW_RE = re.compile(
+    r"\b(?:ghosted|x-?ray|cutaway|semi-?transparent|section view|"
+    r"cross-?section)\b",
+    re.IGNORECASE,
+)
+DEFERRED_LOOSE_RE = re.compile(
+    r"\b(?:only a few turns|half a turn loose|leave[^.]{0,30}\bloose|"
+    r"finger[- ]tight for now|do not tighten yet)\b",
+    re.IGNORECASE,
+)
+DEFERRED_LATER_REF_RE = re.compile(
+    r"\b(?:later|next\s+step|step\s+\d+|final\s+step|"
+    r"after\s+(?:lowering|seating|sliding|placing|mounting|installing|fitting|"
+    r"aligning)|"
+    r"once\s+(?:seated|lowered|in\s+place|aligned|installed|fitted)|"
+    r"until\s+(?:seated|aligned|lowered|step\s+\d+)|"
+    r"tighten(?:ed|ing)?\s+(?:in|after|once|at|during))\b",
+    re.IGNORECASE,
+)
 META_COPY_PATTERNS = (
     r"\bi\s*fix\s*it\b",
     r"print[- ]ready",
@@ -400,13 +464,28 @@ def lint_guide(
           )
       )
       continue
-    if len(bullets) > 7:
+    n_actions = sum(1 for b in bullets if b.get("type", "action") == "action")
+    if n_actions > MAX_ACTIONS_PER_STEP:
       findings.append(
           LintFinding(
-              "G-BULLET-LOAD",
-              "WARN",
-              f"{prefix}: Has {len(bullets)} bullets (> 7). Split into smaller"
-              " atomic steps.",
+              "G-SUBSTEP-LOAD",
+              "ERROR",
+              f"{prefix}: Has {n_actions} action bullets (max"
+              f" {MAX_ACTIONS_PER_STEP}). Split into the next step and keep"
+              " related steps under one 'section' heading.",
+          )
+      )
+    step_spatial = {
+        b.get("color") for b in bullets if b.get("color") in SPATIAL_COLORS
+    }
+    if len(step_spatial) > MAX_MARKER_COLORS_PER_IMAGE:
+      findings.append(
+          LintFinding(
+              "G-SUBSTEP-LOAD",
+              "ERROR",
+              f"{prefix}: Uses {len(step_spatial)} marker colors (max"
+              f" {MAX_MARKER_COLORS_PER_IMAGE} per step) so look-alike hues end"
+              " up side by side. Split the step.",
           )
       )
 
@@ -693,7 +772,392 @@ def lint_guide(
             " reassembly steps.",
         )
     )
+  findings.extend(lint_clarity(guide))
+  findings.extend(lint_overlays(guide))
   return findings
+
+
+def _norm_hw(token: str) -> str:
+  t = re.sub(r"\s+", "", token.lower())
+  return re.sub(r"(es|s)$", "", t)
+
+
+def _label_box_pct(lab: dict[str, Any]) -> tuple[float, float, float, float]:
+  """Returns the label box (x0, y0, x1, y1) in 0-100 frame coordinates."""
+  text = str(lab.get("text", ""))
+  w = (len(text) * LABEL_CHAR_W_PX + 2 * LABEL_PAD_PX) / 4.0
+  h = LABEL_H_PX / 3.0
+  cx, cy = float(lab.get("x", 50)), float(lab.get("y", 50))
+  return cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0
+
+
+def _clamp_label_box(box: tuple[float, float, float, float]):
+  x0, y0, x1, y1 = box
+  m = LABEL_SAFE_MARGIN_PCT
+  dx = max(0.0, m - x0) - max(0.0, x1 - (100 - m))
+  dy = max(0.0, m - y0) - max(0.0, y1 - (100 - m))
+  return x0 + dx, y0 + dy, x1 + dx, y1 + dy
+
+
+def _seg_hits_box(p, q, box, grow=1.2) -> bool:
+  """True if segment p-q passes through the (slightly grown) box."""
+  x0, y0, x1, y1 = box[0] - grow, box[1] - grow, box[2] + grow, box[3] + grow
+  for i in range(21):
+    t = i / 20.0
+    x = p[0] + (q[0] - p[0]) * t
+    y = p[1] + (q[1] - p[1]) * t
+    if x0 <= x <= x1 and y0 <= y <= y1:
+      return True
+  return False
+
+
+def _marker_segments(m: dict[str, Any]):
+  """Returns a marker's outline as 0-100 frame line segments."""
+  shape = m.get("shape")
+  if shape == "arrow":
+    return [(
+        (float(m.get("x1", 0)), float(m.get("y1", 0))),
+        (float(m.get("x2", 0)), float(m.get("y2", 0))),
+    )]
+  if shape == "path":
+    pts = [
+        (float(a[0]), float(a[1]))
+        for a in m.get("points", []) or []
+        if len(a) >= 2
+    ]
+    return list(zip(pts, pts[1:]))
+  if shape in ("circle", "rect"):
+    if shape == "circle":
+      cx, cy = float(m.get("x", 0)), float(m.get("y", 0))
+      r = float(m.get("r", 3.8))
+      x0, y0, x1, y1 = cx - r, cy - r * 4 / 3, cx + r, cy + r * 4 / 3
+    else:
+      x0, y0 = float(m.get("x", 0)), float(m.get("y", 0))
+      x1, y1 = x0 + float(m.get("w", 0)), y0 + float(m.get("h", 0))
+    c = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    return list(zip(c, c[1:] + c[:1]))
+  return []
+
+
+def lint_overlays(guide: dict[str, Any]) -> list[LintFinding]:
+  """Checks overlay labels for clipping, marker overlap, and crowding."""
+  out: list[LintFinding] = []
+  for i, s in enumerate(guide.get("steps", []) or [], start=1):
+    prefix = f"Step {s.get('number', i)} ({s.get('title', 'untitled')})"
+    for im_i, im in enumerate(s.get("images", []) or [], start=1):
+      labels = [l for l in im.get("labels", []) or [] if isinstance(l, dict)]
+      boxes = []
+      for lab in labels:
+        text = str(lab.get("text", ""))
+        raw = _label_box_pct(lab)
+        m = LABEL_SAFE_MARGIN_PCT
+        if raw[0] < m or raw[1] < m or raw[2] > 100 - m or raw[3] > 100 - m:
+          out.append(
+              LintFinding(
+                  "G-LABEL-EDGE",
+                  "WARN",
+                  f"{prefix} visual {im_i}: label '{text[:30]}' reaches into"
+                  f" the {m:.0f}% edge margin and would be clipped or cramped;"
+                  " move it inward (the renderer shifts it, which may cross a"
+                  " marker).",
+              )
+          )
+        if len(text) > LABEL_MAX_CHARS:
+          out.append(
+              LintFinding(
+                  "G-LABEL-CROWDING",
+                  "WARN",
+                  f"{prefix} visual {im_i}: label '{text[:30]}...' has"
+                  f" {len(text)} characters (max {LABEL_MAX_CHARS}); move"
+                  " detail into the bullet.",
+              )
+          )
+        boxes.append((text, _clamp_label_box(raw)))
+      for a in range(len(boxes)):
+        for b in range(a + 1, len(boxes)):
+          ba, bb = boxes[a][1], boxes[b][1]
+          if (
+              ba[0] < bb[2]
+              and bb[0] < ba[2]
+              and ba[1] < bb[3]
+              and bb[1] < ba[3]
+          ):
+            out.append(
+                LintFinding(
+                    "G-LABEL-CROWDING",
+                    "WARN",
+                    f"{prefix} visual {im_i}: labels '{boxes[a][0][:20]}' and"
+                    f" '{boxes[b][0][:20]}' overlap; spread them out.",
+                )
+            )
+      for m_ in im.get("markers", []) or []:
+        for p, q in _marker_segments(m_):
+          hit = next((t for t, bx in boxes if _seg_hits_box(p, q, bx)), None)
+          if hit is not None:
+            out.append(
+                LintFinding(
+                    "G-LABEL-OVERLAP",
+                    "ERROR",
+                    f"{prefix} visual {im_i}: a {m_.get('shape')} marker"
+                    f" crosses the label '{hit[:30]}'. Point markers at the"
+                    " part and put labels beside it, connected by a leader"
+                    " line.",
+                )
+            )
+            break
+  return out
+
+
+def lint_clarity(guide: dict[str, Any]) -> list[LintFinding]:
+  """Checks parts coverage, routes, direction/orientation cues and plain words."""
+  out: list[LintFinding] = []
+  steps = [s for s in guide.get("steps", []) or [] if isinstance(s, dict)]
+  parts_rows = [r for r in guide.get("parts", []) or [] if isinstance(r, dict)]
+  parts_names = " \n".join(str(r.get("name", "")) for r in parts_rows)
+  parts_all = " \n".join(
+      f"{r.get('name', '')} {r.get('qty', '')}" for r in parts_rows
+  )
+  for r in parts_rows:
+    items = HARDWARE_TOKEN_RE.findall(str(r.get("qty", "")))
+    if len({_norm_hw(i) for i in items}) > 3:
+      out.append(
+          LintFinding(
+              "G-BOM-BUNDLED",
+              "WARN",
+              f"Parts row '{r.get('name', '')}' bundles {len(items)} hardware"
+              " items in one quantity string. Give each screw size, spacer,"
+              " nut, washer and insert its own row.",
+          )
+      )
+  reused: set[str] = set()
+  for s_ in steps:
+    for b in s_.get("bullets", []) or []:
+      txt = str(b.get("text", ""))
+      if re.search(
+          r"\b(?:release|remove|unscrew|loosen|take out)\b", txt, re.I
+      ):
+        reused |= {_norm_hw(t) for t in HARDWARE_TOKEN_RE.findall(txt)}
+  if parts_rows:
+    named_norm = _norm_hw(parts_names)
+    missing: set[str] = set()
+    for s in steps:
+      for b in s.get("bullets", []) or []:
+        for tok in HARDWARE_TOKEN_RE.findall(str(b.get("text", ""))):
+          nt = _norm_hw(tok)
+          if nt in ("insert", "standoff") and re.search(
+              r"printed", str(b.get("text", "")), re.IGNORECASE
+          ):
+            continue
+          if nt not in named_norm and nt not in reused:
+            missing.add(tok.strip())
+    if missing:
+      out.append(
+          LintFinding(
+              "G-BOM-COVERAGE",
+              "ERROR",
+              "Hardware named in steps has no dedicated parts row: "
+              + ", ".join(sorted(missing)[:8])
+              + ".",
+          )
+      )
+  install_step: dict[str, int] = {}
+  for i, s in enumerate(steps, start=1):
+    for pid in s.get("installs", []) or []:
+      install_step.setdefault(str(pid), i)
+  src_steps: dict[str, list[int]] = {}
+  cues = guide.get("orientation_cues", {}) or {}
+  for i, s in enumerate(steps, start=1):
+    prefix = f"Step {s.get('number', i)} ({s.get('title', 'untitled')})"
+    images = [im for im in s.get("images", []) or [] if isinstance(im, dict)]
+    markers: list[dict[str, Any]] = []
+    for im in images:
+      markers.extend(im.get("markers", []) or [])
+    bullets = [b for b in s.get("bullets", []) or [] if isinstance(b, dict)]
+    copy = " ".join(
+        [str(s.get("title", ""))]
+        + [str(b.get("text", "")) for b in bullets]
+        + [str(im.get("caption", "")) for im in images]
+    )
+    for im in images:
+      src = str(im.get("src", ""))
+      if src:
+        src_steps.setdefault(src, []).append(i)
+      for pid in im.get("shows", []) or []:
+        if install_step.get(str(pid), 0) > i:
+          out.append(
+              LintFinding(
+                  "G-FUTURE-PARTS",
+                  "ERROR",
+                  f"{prefix}: visual '{src}' shows '{pid}', which is installed"
+                  f" in step {install_step[str(pid)]}. Use a render"
+                  " without it.",
+              )
+          )
+      cap = str(im.get("caption", ""))
+      has_spatial = any(
+          m.get("color") in SPATIAL_COLORS for m in im.get("markers") or []
+      )
+      m_occ = OCCLUDED_TARGET_RE.search(cap) if has_spatial else None
+      if m_occ and not XRAY_VIEW_RE.search(cap):
+        out.append(
+            LintFinding(
+                "G-OCCLUDED-TARGET",
+                "ERROR",
+                f"{prefix}: caption describes a spatial marker target as"
+                f" '{m_occ.group(0)}' on a non-cutaway visual. Switch to an"
+                " unoccluded, flipped, ghosted/X-ray, or cutaway view—or report"
+                " a blind-access CAD defect instead of pointing at an exterior"
+                " wall.",
+            )
+        )
+    groups = []
+    for im in images:
+      cols = {
+          m.get("color")
+          for m in im.get("markers", []) or []
+          if m.get("color") in SPATIAL_COLORS
+      }
+      if cols:
+        groups.append(cols)
+    disjoint = all(not (a & b) for a, b in itertools.combinations(groups, 2))
+    if len(groups) >= 2 and disjoint:
+      exploded_pair = (
+          sum(
+              bool(
+                  re.search(
+                      r"explod|assembled",
+                      str(im.get("caption", "")) + str(im.get("src", "")),
+                      re.I,
+                  )
+              )
+              for im in images
+          )
+          >= 2
+      )
+      if not exploded_pair:
+        out.append(
+            LintFinding(
+                "G-VISUAL-GROUPS",
+                "ERROR",
+                f"{prefix}: its {len(groups)} visuals carry separate bullet"
+                " groups. Give each visual and its bullets their own step"
+                " under a shared 'section'.",
+            )
+        )
+    for b in bullets:
+      text = str(b.get("text", ""))
+      color = b.get("color")
+      if ROUTE_RE.search(text) and b.get("type", "action") == "action":
+        bound = color in SPATIAL_COLORS and any(
+            m.get("color") == color and m.get("shape") in ("path", "arrow")
+            for m in markers
+        )
+        if not bound:
+          out.append(
+              LintFinding(
+                  "G-ROUTING-VISUAL",
+                  "ERROR",
+                  f"{prefix}: route bullet needs a color and a matching 'path'"
+                  f" (or 'arrow') marker from start to end: '{text[:60]}'.",
+              )
+          )
+      if DIRECTION_RE.search(text) and b.get("type", "action") == "action":
+        arrow = color in SPATIAL_COLORS and any(
+            m.get("color") == color and m.get("shape") in ("arrow", "path")
+            for m in markers
+        )
+        badge = any(im.get("view_badge") for im in images)
+        if not (arrow and badge):
+          out.append(
+              LintFinding(
+                  "G-DIRECTION-VISUAL",
+                  "ERROR",
+                  f"{prefix}: upward/underside action needs a direction 'arrow'"
+                  " in its color and a 'view_badge' (e.g. 'Bottom view: base"
+                  " flipped over') with the fasteners drawn on their axes.",
+              )
+          )
+    for pid in s.get("installs", []) or []:
+      cue = cues.get(str(pid))
+      if not cue:
+        continue
+      has_profile = any(im.get("up_axis") for im in images)
+      up_word = str(cue.get("up", "")).split(" ")[0:2]
+      names_up = bool(re.search(r"\b(up|down|top|bottom)\b", copy, re.I))
+      if not (has_profile and names_up):
+        out.append(
+            LintFinding(
+                "G-ORIENTATION-CUE",
+                "ERROR",
+                f"{prefix}: '{pid}' looks symmetric but is not. Add a"
+                " side-profile visual with 'up_axis' and a bullet naming the"
+                f" feature that faces up ({' '.join(up_word)}...).",
+            )
+        )
+    m_axis = AXIS_LABEL_RE.search(copy)
+    if m_axis:
+      out.append(
+          LintFinding(
+              "G-AXIS-LABEL",
+              "WARN",
+              f"{prefix}: axis label '{m_axis.group(0)}' in builder copy. Name"
+              " the place by a landmark (e.g. 'the side facing the speaker"
+              " grille').",
+          )
+      )
+    for pat, repl in JARGON_TERMS.items():
+      m_j = re.search(pat, copy, re.IGNORECASE)
+      if m_j:
+        out.append(
+            LintFinding(
+                "G-JARGON",
+                "WARN",
+                f"{prefix}: '{m_j.group(0)}' is jargon; write '{repl}'.",
+            )
+        )
+    m_p = DESIGN_PRECISION_RE.search(copy)
+    if m_p:
+      out.append(
+          LintFinding(
+              "G-DESIGN-PRECISION",
+              "WARN",
+              f"{prefix}: '{m_p.group(0)}' is design precision a builder cannot"
+              " measure; drop it or round it.",
+          )
+      )
+    m_loose = DEFERRED_LOOSE_RE.search(copy)
+    if m_loose and not DEFERRED_LATER_REF_RE.search(copy):
+      out.append(
+          LintFinding(
+              "G-DEFERRED-TORQUE",
+              "WARN",
+              f"{prefix}: leaves a fastener loose ('{m_loose.group(0)}') with"
+              " no reference to when it gets tightened. State its clamping or"
+              " adjustment purpose and which later step tightens it.",
+          )
+      )
+    if re.search(r"\bstandoffs?\b", copy, re.I) and not re.search(
+        r"\bstandoff", parts_all, re.I
+    ):
+      out.append(
+          LintFinding(
+              "G-PRINTED-STANDOFF",
+              "WARN",
+              f"{prefix}: 'standoff' is not a purchased part here. Call printed"
+              " features 'posts (printed into the part, nothing to buy)'.",
+          )
+      )
+  for src, idxs in src_steps.items():
+    if len(set(idxs)) >= 2 and "flatlay" not in src and "tool" not in src:
+      out.append(
+          LintFinding(
+              "G-VISUAL-REUSE",
+              "WARN",
+              f"Render '{src}' is reused in steps {sorted(set(idxs))}. A later"
+              " step's render can show parts that are not installed yet.",
+          )
+      )
+  return out
 
 
 _CODE_CHIP_RE = re.compile(
@@ -1185,6 +1649,35 @@ def _render_marker_svg(m: dict[str, Any], base_svg: str, uid: str) -> str:
         ' stroke-linecap="round" stroke-linejoin="round"/>'
         "</g>"
     )
+  if shape == "path":
+    pts = [
+        (float(p[0]) * 4.0, float(p[1]) * 3.0)
+        for p in m.get("points", []) or []
+        if len(p) >= 2
+    ]
+    if len(pts) < 2:
+      return ""
+    (px1, py1), (px2, py2) = pts[-2], pts[-1]
+    ang = math.atan2(py2 - py1, px2 - px1)
+    hl = 13.0
+    hx1 = px2 - hl * math.cos(ang - 0.48)
+    hy1 = py2 - hl * math.sin(ang - 0.48)
+    hx2 = px2 - hl * math.cos(ang + 0.48)
+    hy2 = py2 - hl * math.sin(ang + 0.48)
+    line_d = "M " + " L ".join(f"{x:.1f} {y:.1f}" for x, y in pts)
+    path_d = (
+        f"{line_d} M {hx1:.1f} {hy1:.1f} L {px2:.1f} {py2:.1f}"
+        f" L {hx2:.1f} {hy2:.1f}"
+    )
+    return (
+        f"<g {attr}>"
+        f'<path d="{path_d}" fill="none" stroke="{halo}" stroke-width="5.6"'
+        ' stroke-linecap="round" stroke-linejoin="round" opacity="0.92"/>'
+        f'<path d="{path_d}" fill="none" stroke="{stroke}" stroke-width="3"'
+        ' stroke-dasharray="7 4" stroke-linecap="round"'
+        ' stroke-linejoin="round"/>'
+        "</g>"
+    )
   if shape == "arc":
     cx = float(m.get("x", 50)) * 4.0
     cy = float(m.get("y", 50)) * 3.0
@@ -1299,6 +1792,59 @@ def _render_visual_svg(
       colors.add(col)
     uid = f"loupe-s{step_idx}-i{img_idx}-m{m_i}"
     markers_html.append(_render_marker_svg(m, base_svg, uid))
+  for lab in img.get("labels", []) or []:
+    if not isinstance(lab, dict) or not str(lab.get("text", "")).strip():
+      continue
+    x0, y0, x1, y1 = _clamp_label_box(_label_box_pct(lab))
+    bx, by, bw, bh = x0 * 4.0, y0 * 3.0, (x1 - x0) * 4.0, (y1 - y0) * 3.0
+    leader = ""
+    if "ax" in lab and "ay" in lab:
+      axp, ayp = float(lab["ax"]) * 4.0, float(lab["ay"]) * 3.0
+      lx = min(max(axp, bx), bx + bw)
+      ly = min(max(ayp, by), by + bh)
+      leader = (
+          f'<line x1="{lx:.1f}" y1="{ly:.1f}" x2="{axp:.1f}" y2="{ayp:.1f}"'
+          ' stroke="#fff" stroke-width="3.2"/>'
+          f'<line x1="{lx:.1f}" y1="{ly:.1f}" x2="{axp:.1f}" y2="{ayp:.1f}"'
+          ' stroke="#18181B" stroke-width="1.2"/>'
+          f'<circle cx="{axp:.1f}" cy="{ayp:.1f}" r="2.2" fill="#18181B"'
+          ' stroke="#fff" stroke-width="1"/>'
+      )
+    markers_html.append(
+        f'<g class="ag-label">{leader}'
+        f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}"'
+        ' rx="3" fill="#fff" fill-opacity="0.96" stroke="#18181B"'
+        ' stroke-width="0.8"/>'
+        f'<text x="{bx + LABEL_PAD_PX:.1f}" y="{by + bh / 2.0 + 4.0:.1f}"'
+        ' font-size="11" font-family="sans-serif" fill="#18181B">'
+        f'{html.escape(str(lab.get("text", "")))}</text></g>'
+    )
+  badge = str(img.get("view_badge", "")).strip()
+  if badge:
+    bw = 14 + 5.6 * len(badge)
+    markers_html.append(
+        '<g class="ag-view-badge">'
+        f'<rect x="8" y="8" width="{bw:.1f}" height="22" rx="11"'
+        ' fill="#18181B" opacity="0.88"/>'
+        '<text x="15" y="23" font-size="11.5" font-family="sans-serif"'
+        f' fill="#fff">{html.escape(badge)}</text></g>'
+    )
+  up = img.get("up_axis")
+  if isinstance(up, dict):
+    ux = float(up.get("x", 90)) * 4.0
+    uy = float(up.get("y", 80)) * 3.0
+    ang = float(up.get("angle", -90))
+    markers_html.append(
+        f'<g class="ag-up-axis" transform="translate({ux:.1f},{uy:.1f})'
+        f' rotate({ang + 90:.1f})">'
+        '<path d="M 0 0 L 0 -46 M -8 -36 L 0 -46 L 8 -36" fill="none"'
+        ' stroke="#fff" stroke-width="6" stroke-linecap="round"/>'
+        '<path d="M 0 0 L 0 -46 M -8 -36 L 0 -46 L 8 -36" fill="none"'
+        ' stroke="#18181B" stroke-width="3" stroke-linecap="round"/>'
+        '<text x="0" y="14" text-anchor="middle" font-size="12"'
+        ' font-weight="700" font-family="sans-serif" fill="#18181B"'
+        ' stroke="#fff" stroke-width="3" paint-order="stroke">UP</text></g>'
+    )
   caption = html.escape(
       str(img.get("caption", f"Step {step_idx} visual {img_idx + 1}"))
   )
@@ -2655,7 +3201,8 @@ SAMPLE_GUIDE: dict[str, Any] = {
         },
         {
             "number": 2,
-            "title": "Shutting down and disconnecting power",
+            "title": "Cooling down the printer",
+            "section": "Shut down",
             "images": [
                 {
                     "caption": "Select Cooldown on the control menu",
@@ -2681,6 +3228,32 @@ SAMPLE_GUIDE: dict[str, Any] = {
                         "h": 9,
                     }],
                 },
+            ],
+            "bullets": [
+                {
+                    "type": "warning",
+                    "text": (
+                        "**Thermal hazard:** Confirm all internal "
+                        "heaters read below **35°C** before "
+                        "touching the shroud."
+                    ),
+                },
+                {
+                    "type": "action",
+                    "color": "red",
+                    "text": (
+                        "Navigate to *Preheat -> Cooldown* and wait "
+                        "until components reach ambient "
+                        "temperature."
+                    ),
+                },
+            ],
+        },
+        {
+            "number": 3,
+            "title": "Disconnecting power",
+            "section": "Shut down",
+            "images": [
                 {
                     "caption": "Switch rear rocker to O and unplug mains cord",
                     "svg": (
@@ -2702,14 +3275,14 @@ SAMPLE_GUIDE: dict[str, Any] = {
                     "markers": [
                         {
                             "shape": "circle",
-                            "color": "blue",
+                            "color": "red",
                             "x": 36,
                             "y": 45,
                             "r": 7,
                         },
                         {
                             "shape": "arrow",
-                            "color": "green",
+                            "color": "blue",
                             "x1": 62,
                             "y1": 50,
                             "x2": 82,
@@ -2717,55 +3290,23 @@ SAMPLE_GUIDE: dict[str, Any] = {
                         },
                     ],
                 },
-                {
-                    "caption": "Place cardboard shield under carriage",
-                    "tool_lineup": [{
-                        "kind": "cardboard_box",
-                        "label": "Work surface shield",
-                    }],
-                    "markers": [{
-                        "shape": "arrow",
-                        "color": "orange",
-                        "x1": 74,
-                        "y1": 30,
-                        "x2": 56,
-                        "y2": 45,
-                    }],
-                },
             ],
             "bullets": [
                 {
-                    "type": "warning",
-                    "text": (
-                        "**Thermal hazard:** Confirm all internal "
-                        "heaters read below **35°C** before "
-                        "touching the shroud."
-                    ),
-                },
-                {
                     "type": "action",
                     "color": "red",
-                    "text": (
-                        "Navigate to *Preheat -> Cooldown* and wait "
-                        "until components reach ambient "
-                        "temperature."
-                    ),
-                },
-                {
-                    "type": "action",
-                    "color": "blue",
                     "text": "Flip the rear power switch **OFF** (symbol `O`).",
                 },
                 {
                     "type": "action",
-                    "color": "green",
+                    "color": "blue",
                     "text": (
                         "Unplug the AC power cord from the rear receptacle."
                     ),
                 },
                 {
                     "type": "action",
-                    "color": "orange",
+                    "color": "black",
                     "text": (
                         "Place the cardboard shield flat across the lower deck."
                     ),
@@ -2773,7 +3314,7 @@ SAMPLE_GUIDE: dict[str, Any] = {
             ],
         },
         {
-            "number": 3,
+            "number": 4,
             "title": "Disconnecting and removing the fan",
             "images": [{
                 "caption": "Unlatch fan header and release mounting screws",
@@ -2893,7 +3434,7 @@ SAMPLE_GUIDE: dict[str, Any] = {
             ],
         },
         {
-            "number": 4,
+            "number": 5,
             "title": "New fan: parts preparation",
             "images": [
                 {
@@ -2931,7 +3472,7 @@ SAMPLE_GUIDE: dict[str, Any] = {
             ],
         },
         {
-            "number": 5,
+            "number": 6,
             "title": "Installing the fan and routing cables",
             "images": [{
                 "caption": "Mount retainer and torque screws",
@@ -3061,7 +3602,7 @@ SAMPLE_GUIDE: dict[str, Any] = {
             ],
         },
         {
-            "number": 6,
+            "number": 7,
             "title": "Verifying fan airflow and tachometer",
             "images": [{
                 "caption": "Run Diagnostic Fan Self-Test",

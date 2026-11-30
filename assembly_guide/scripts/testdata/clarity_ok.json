@@ -1,0 +1,146 @@
+{
+  "title": "Clarity fixture that passes",
+  "archetype": "assembly",
+  "parts": [
+    {
+      "name": "M2x16 socket cap screw",
+      "qty": "4x"
+    },
+    {
+      "name": "Closed GT2 belt 160 mm",
+      "qty": "1x"
+    }
+  ],
+  "orientation_cues": {
+    "spindle": {
+      "up": "plain end",
+      "down": "toothed pulley end",
+      "why": "pulley lines up with the motor pulley"
+    }
+  },
+  "steps": [
+    {
+      "number": 1,
+      "title": "Fasten the servo from underneath",
+      "section": "Turret",
+      "installs": [
+        "m2x16"
+      ],
+      "images": [
+        {
+          "src": "flipped.png",
+          "shows": [
+            "base",
+            "m2x16"
+          ],
+          "view_badge": "Bottom view: base flipped over",
+          "markers": [
+            {
+              "shape": "circle",
+              "color": "red",
+              "x": 35,
+              "y": 40,
+              "r": 3
+            },
+            {
+              "shape": "circle",
+              "color": "red",
+              "x": 65,
+              "y": 40,
+              "r": 3
+            },
+            {
+              "shape": "circle",
+              "color": "red",
+              "x": 35,
+              "y": 60,
+              "r": 3
+            },
+            {
+              "shape": "circle",
+              "color": "red",
+              "x": 65,
+              "y": 60,
+              "r": 3
+            },
+            {
+              "shape": "arrow",
+              "color": "red",
+              "x1": 50,
+              "y1": 88,
+              "x2": 50,
+              "y2": 62
+            }
+          ]
+        }
+      ],
+      "bullets": [
+        {
+          "type": "action",
+          "color": "red",
+          "fastener_count": 4,
+          "text": "**Flip the base over** and thread four **M2x16** screws up through the recessed holes into the servo."
+        }
+      ]
+    },
+    {
+      "number": 2,
+      "title": "Lower the turret spindle",
+      "section": "Turret",
+      "installs": [
+        "spindle",
+        "belt"
+      ],
+      "images": [
+        {
+          "src": "spindle_side.png",
+          "shows": [
+            "spindle",
+            "belt"
+          ],
+          "up_axis": {
+            "x": 88,
+            "y": 80,
+            "angle": -90
+          },
+          "markers": [
+            {
+              "shape": "path",
+              "color": "red",
+              "points": [
+                [
+                  20,
+                  30
+                ],
+                [
+                  50,
+                  20
+                ],
+                [
+                  80,
+                  30
+                ]
+              ]
+            }
+          ],
+          "labels": [
+            {
+              "text": "Toothed end down",
+              "x": 30,
+              "y": 75,
+              "ax": 45,
+              "ay": 62
+            }
+          ]
+        }
+      ],
+      "bullets": [
+        {
+          "type": "action",
+          "color": "red",
+          "text": "**Loop the belt** around the spindle's large toothed pulley, then hold the spindle with the toothed end down and the plain end up."
+        }
+      ]
+    }
+  ]
+}

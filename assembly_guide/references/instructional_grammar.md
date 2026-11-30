@@ -34,7 +34,7 @@ prevent one of them:
 | **Procedure types (`archetype`)** | `assembly` (first-time kit build), `roundtrip` (disassembly → parts prep → explicit assembly → check), or `teardown` (symmetric swap) | Use `roundtrip` whenever reassembly is asymmetric; use `teardown` only for symmetric swaps |
 | **Front matter** | Title, product summary, variant note, logistics row, **Table of Contents card**, tools and parts tables, and optional 1:1 fastener card | Always include logistics and a tools step when tools could be confused |
 | **Step header** | `2px` orange accent rule (`#FA6831`), condensed uppercase `STEP N`, and a 2-6 word objective title | Keep titles short and parallel |
-| **Visuals** | Screen: **all visuals shown simultaneously** (`1-up` beside bullets, `2-up` or `3-up` in a row above bullets). Print: single visuals centered up to `140 mm` width above bullets | Cap each step at **1-3 visuals**: 1-up for one action, 2-up for `locate → act`, 3-up for `context → action → result` |
+| **Visuals** | Screen: **all visuals shown simultaneously** (`1-up` beside bullets, `2-up` or `3-up` in a row above bullets). Print: single visuals centered up to `140 mm` width above bullets | Cap each step at **1-3 visuals of the same action**: 1-up for one action, 2-up for `locate → act` or exploded + assembled. When visuals show different actions, split them into separate steps under one `section` heading (`G-VISUAL-GROUPS`) |
 | **Bullet glyph** | **Solid hexagon** in the marker color, black for non-spatial bullets | Every colored bullet matches a marker of the same color in that step |
 | **Reassembly** | Explicit parts preparation step, then full assembly, torque, firmware, and calibration (`teardown` appends a reverse-order banner plus per-step `📌` reminders) | Never use the reverse-order note when reassembly adds torque limits, datums, single-use consumables, or calibration |
 | **Closure** | Milestone notes, tool stowage, functional self-test, and lined notes pages in print | End every guide with an observable functional check and tool stowage |
@@ -66,8 +66,8 @@ small steps never pair near neighbors.
 
 *   Never pair near neighbors (red/orange, orange/yellow, blue/cyan,
     red/magenta) in a step with 3 or fewer colors (`G-COLOR-CONFUSABLE`).
-*   Use at most **3 marker colors per visual** (`G-MARKER-COLORS`). Split the
-    visual or merge bullets beyond that.
+*   Use at most **3 marker colors per step** (`G-MARKER-COLORS`,
+    `G-SUBSTEP-LOAD`). Split the step or merge bullets beyond that.
 *   Never name a marker color in prose (*"the red ring"*). The bullet glyph
     already carries the color, and recoloring makes the word stale
     (`G-COLOR-WORD`).
@@ -121,6 +121,22 @@ bearing stack, or a multi-tier PCB stack), provide **at least two 3D visuals**:
         pulley, hub plate, timing belt, driven gear) stay opaque and labeled so
         internal routing and tooth engagement are immediately clear.
 
+### Readable Overlays
+
+Labels and markers are read at PDF page size, often printed. A label that an
+arrow crosses, that touches the frame edge, or that sits on a busy background
+cannot be read reliably.
+
+*   **Labels never collide with markers**: the arrow tip points at the part; the
+    label sits beside it with a leader line. Never route an arrow through text
+    (`G-LABEL-OVERLAP`).
+*   **Padding and contrast**: every label is dark text in an opaque white box
+    with about 5 px of padding and a thin dark border.
+*   **Safe margin**: keep every label at least 5% inside the frame edge, so
+    nothing looks clipped in print or in the lightbox (`G-LABEL-EDGE`).
+*   **Short labels**: 40 characters or fewer; part name plus one cue ("3.
+    Pulley: wide base down"). Detail belongs in the bullet (`G-LABEL-CROWDING`).
+
 ### Neutral Base Visuals
 
 Markers only read as foreground when nothing else in the frame is saturated. The
@@ -151,7 +167,12 @@ schematics, tool lineups, screens) and draws markers on top at full saturation.
     diagonal/isometric headers under `G-OVERSIZED-RECT`)—never let a `rect`
     cross over right-hand diagram text labels.
 *   **`arrow`**: Linear motion, insertion axis, pointer to a narrow datum, or
-    pointer to a perspective fastener cluster.
+    pointer to a perspective fastener cluster. Every marker tip must land on a
+    **visible surface of its actual target**, never on an opaque wall, rim, or
+    skirt hiding the target (`G-OCCLUDED-TARGET`). Switch to a cutaway,
+    ghosted/X-ray, flipped, or access-hole render—or stop and report a
+    blind-access CAD defect if no driver path exists once surrounding parts are
+    seated.
 *   **`arc`**: Clockwise (`cw`) or counterclockwise (`ccw`) rotation. Pair with
     explicit "clockwise" or "counterclockwise" text when the view is inverted.
 *   **`loupe`**: A circular 2x-3x inset for a small feature inside a wide shot,
@@ -209,7 +230,16 @@ schematics, tool lineups, screens) and draws markers on top at full saturation.
 4.  **Counter-torque**: When torquing a threaded part on a fragile assembly,
     give counter-holding its own bullet and visual before the torque bullet.
 5.  **Cable routing**: Name the exact channel, slot, and any excluded wires.
-    Never write "route the cables neatly".
+    Never write "route the cables neatly". Give the route its own colored bullet
+    bound to a `path` marker drawn from start to end on a visual that shows both
+    ends (`G-ROUTING-VISUAL`). A connector that just plugs straight in needs no
+    route drawing. 5b. **Flexible loops (closed belts, chains, O-rings)**: Use
+    this order, split across steps of ≤ 4 actions: (1) give slack (screws loose,
+    motor slid toward the driven part), (2) loop the larger pulley first, (3)
+    lower or seat that part, (4) hook the smaller pulley, (5) check the teeth
+    mesh along the whole wrap. Tension in a later step, along the slot direction
+    in the CAD model. Open belts clamped at both ends follow the design's own
+    clamp → pulley → idler → clamp order.
 6.  **Parts preparation & hardware disambiguation**: Before installing
     replacement or kit parts, stage them with quantities in a dedicated step so
     worn, unused, and active hardware never mix:
@@ -254,6 +284,39 @@ schematics, tool lineups, screens) and draws markers on top at full saturation.
         orientation.
 7.  **Closed-loop finish**: End with an active test, stow temporary jigs and
     shields, and close with a short completion note.
+
+### Builder Vocabulary (Plain Words Without Lost Detail)
+
+Use these replacements only for features the design actually has; the table is a
+vocabulary, not a list of features to add. Write for a first-time builder, in
+the voice of a clear instruction writer: start each action with a **bold
+physical verb**, give the place by landmark, and add a short "why" in plain text
+only when skipping the step could put a part in backward or damage it. Every
+check must come from the real design (*"the screw head sits flush with the
+cap"*), never an invented click, tug, or number. Keep sizes, SKUs, torque, and
+look-alike warnings.
+
+<!-- mdformat off(prevent table wrapping) -->
+
+| Avoid (`G-JARGON`, `G-AXIS-LABEL`, `G-DESIGN-PRECISION`) | Write instead |
+| :--- | :--- |
+| `-Y` / `+X side` / `X axis` | "the front, facing the speaker grille" / "the left side, next to the USB-C window" / "along the rail" |
+| split kerf | the thin slot cut through the ring |
+| captive nut / nut trap | the nut in its pocket or slot (describe actual CAD shape: say "hexagon-shaped pocket" only when a closed hex recess prevents spinning; for a wider open rectangular slot, say "open nut slot" and instruct bracing the nut with pliers or a wrench) |
+| inner / outer race | inner / outer ring of the bearing |
+| counterbore | recessed hole |
+| journal | smooth section of the shaft |
+| BCD / bolt circle | the circle of holes |
+| preload | press down lightly while tightening |
+| standoff (for a printed feature) | post, "printed into the base shell" |
+| `Ø29.84 mm` (design precision) | leave it out, or round to what a builder can measure |
+
+<!-- mdformat on -->
+
+Before                                                                                                               | After
+:------------------------------------------------------------------------------------------------------------------- | :----
+Drop one M3 hex nut into the `-Y` nut trap pocket of the spindle clamp ring.                                         | **Drop an M3 nut into the pocket** next to the thin slot. *(Use "hexagon-shaped pocket" only if CAD closes tight around the flats; if the slot is wider than the nut corners, tell the builder to hold the nut with pliers or a wrench while tightening.)*
+Insert the screw across the `1.6 mm` split kerf into the captive M3 nut and tighten to preload the dual inner races. | **Thread the M3x20 screw across the thin slot into the nut.** Tighten while pressing the ring down lightly, so the ring grips the spindle and both bearings stay snug. *(When leaving it loose during bench prep, state what gripping job it does and which later step tightens it.)*
 
 ### Builder Register
 
