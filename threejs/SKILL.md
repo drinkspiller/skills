@@ -347,6 +347,35 @@ so their inner radius meets the bezel outer rim cleanly (`fwidth(r)` edge
 antialiasing), keep ground-plane `polygonOffset` minimal, and keep
 `polygonOffset: false` on opaque character shaders.
 
+### 5. Third-Person Pointer Lock, Latched Input Yaw & Paired Escape
+
+-   **Avoid auto-chase spirals with camera-relative input:** Auto-rotating a
+    follow camera behind a player-driven character while reading camera-relative
+    `WASD`/arrow input makes holding left or right spiral. Keep camera yaw
+    decoupled under Pointer Lock, and reserve aggressive auto-chase for
+    autopilot paths.
+-   **Latch movement yaw during delayed camera catch-up:** When easing the
+    camera behind velocity after an idle-mouse delay, latch a world-space
+    `inputYaw` while the same movement key mask stays held. Apply player aim
+    deltas to both `camYaw` and `inputYaw` together; never overwrite
+    `inputYaw = camYaw` on `pointermove`, or a small mouse bump after catch-up
+    reverses the character's heading.
+-   **Handle paired `Escape` on Pointer Lock exit:** When binding `Escape` and
+    user-initiated `pointerlockchange` unlock to a pause menu, ignore a
+    follow-up `Escape` `keydown` arriving within a short grace window (around
+    `60 ms`) of the unlock so one press does not pause and immediately resume.
+    Clear the tracked locked flag synchronously when calling `exitPointerLock()`
+    programmatically, and re-request lock on resume only for desktop active play
+    (not touch mode).
+-   **Headless Chromium / Playwright checks:** Synthetic `KeyboardEvent`s inside
+    `page.evaluate` carry user activation and can grant Pointer Lock
+    asynchronously. Headless Chromium omits `movementX` under lock, so dispatch
+    `new PointerEvent("pointermove", { movementX })` to `window`. After resuming
+    with `Escape`, re-locked canvases intercept `page.click` on HUD buttons;
+    pause with `Escape` and await `document.pointerLockElement === null` first.
+    Close one WebGL browser context before opening another under SwiftShader to
+    avoid navigation timeouts.
+
 ## Projective 3D Panorama Stages
 
 ### 1. Indoor Forced-Perspective Atrium Envelope vs. Monocular Disparity Warping
