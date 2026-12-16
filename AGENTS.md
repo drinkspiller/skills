@@ -124,13 +124,26 @@
     behalf, use polite phrasing such as "please" and never open with "Hey",
     "quick heads-up", or "quick note".
 -   **`ask_question` Contract**:
-    1.  Print full analysis, pros/cons, and recommendation in visible chat
-        `content` FIRST, grounding every question in plain-language orientation
-        context and verified on-screen UI or menu labels rather than inferred
-        terms. Never rely on `thinking` content for analysis.
-    2.  Call `ask_question` in the same turn with a single-sentence `question`
-        (<=15 words, no markdown) and 2-4 options in the user's voice (2 for
-        binary confirmations; `"(Recommended) ..."` first).
+    1.  Emit one short lead-in sentence in chat naming the topic. Put the full
+        decision inside `ask_question.questions[0].question` (keeps Gemini from
+        dropping the tool call and Opus from writing prose into `thinking`).
+    2.  Keep the locked layout (`## <Topic>`, unlabeled overview, `OPTIONS`
+        eyebrow, big bold numbered option titles with `Recommended` pill, `pl-5`
+        indent, and 1-line `Pros:`/`Cons:`). Write as short as needed to plainly
+        and adequately communicate (hard max `300` words visible unless a safety
+        caveat needs more; do not pad short checks). State concrete facts in
+        plain words (no vague labels like `"is safe"`, `"is fine"`,
+        `"looks good"`, or `"is clean"`; active voice, `<= 25` words per
+        sentence, flat factual tone), grounded in verified on-screen UI or menu
+        labels rather than inferred terms. Translate raw CLI tags/RPCs/line
+        numbers and keep-and-define only load-bearing terms the reader acts on
+        (unbackticked). Mitigate critical operational drawbacks before
+        recommending, keep all risk-bearing caveats intact, and end the
+        overview with a direct closing question (e.g., `"How would you like to
+        proceed?"`). Match 2-4 option labels 1:1 (2 for binary confirmations;
+        `"(Recommended) ..."` first).
+    3.  When answering an informational follow-up (no open decision), start with
+        `# <Topic>` (H1) in chat and skip `ask_question`.
 -   **Explicit Approval & Scope Gates**:
     -   Words like *"before"*, *"first"*, *"just"*, *"only"*, *"don't"*, *"tell
         me why"*, *"check"*, *"investigate"*, *"analyze"*, or *"explain"*
