@@ -173,6 +173,18 @@
     whether it is an editable field or a comment box, the exact click/save
     action, and the literal copy-paste block (offer CLI execution when a write
     CLI exists).
+-   **Plain-Language UI Status Panels & Prototypes**: Companion UI progress and
+    status drawers must use layperson-scannable labels naming concrete nouns
+    (such as `findings`) and active milestone goals, keeping internal IDs
+    collapsed. Interactive UX prototypes comparing options must clearly separate
+    proposed product UI from explanatory orientation callouts in plain prose
+    without internal jargon.
+-   **Generalized Pipeline Fixes & Context Docs**: When user feedback identifies
+    a missed defect class in a skill-backed pipeline, propagate generalized
+    detection checks into the reusable skill/workflow templates alongside fixing
+    the active project. Initialize or confirm a project context directory (such
+    as `armature/`) early on multi-milestone engineering or infrastructure
+    workstreams.
 
 ## 3. VCS, Code Craft & Output Hygiene
 
