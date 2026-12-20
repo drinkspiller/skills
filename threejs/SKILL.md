@@ -376,6 +376,60 @@ antialiasing), keep ground-plane `polygonOffset` minimal, and keep
     Close one WebGL browser context before opening another under SwiftShader to
     avoid navigation timeouts.
 
+### 6. Mobile WebGL2 & Android Mali Boot Stability
+
+-   **Avoid `generateMipmap` on immutable `texStorage2D` on Android Mali:** On
+    Mali-G710/G715 GPUs, generating mipmaps on immutable 2D textures can drop
+    the WebGL context during upload. When targeting Android Mali renderers, wrap
+    `texStorage2D` to allocate mutable `texImage2D` mip levels strictly for
+    complete uncompressed 2D mip chains (`mipCount === maxLevels`), leaving
+    single-level, partial-chain, and compressed textures untouched.
+-   **Drain shaders per compile without `KHR_parallel_shader_compile`:** Many
+    mobile WebGL2 backends omit `KHR_parallel_shader_compile`. Queuing dozens
+    of `renderer.compile()` calls and reading `GL_LINK_STATUS` afterward causes
+    multi-second stalls and GPU watchdog resets. When the extension is absent,
+    drain each newly compiled program immediately so the frame budget sees real
+    link time, and yield every few texture uploads.
+-   **Production guards and memory caps:** Set `renderer.debug.checkShaderErrors`
+    to `false` in production (Three.js `r174` calls `.trim()` on `null` info
+    logs and adds synchronous stalls). Skip multisampled HDR render targets on
+    mobile or `WEBGL_multisampled_render_to_texture` (keep SMAA), fall back to
+    `UnsignedByteType` without bloom when float and half-float color-buffer
+    extensions are missing, and resize oversized mobile textures (e.g., 4096 to
+    2048 px) and shadow maps (e.g., 2048 to 1024 px, doubling `normalBias`).
+-   **Origin WebGL reset block & Chromium ANGLE Vulkan:** After repeated GPU
+    resets, Chromium blocks WebGL for the origin until the browser is
+    force-closed and reopened. When testing Chromium 134 Android with
+    `--use-gl=angle --use-angle=vulkan`, also pass
+    `--use-cmd-decoder=passthrough` to avoid GPU process crashes on reload.
+
+### 7. Clickable Hover Labels & Touch Tap Slop Over a Canvas
+
+-   **Keep hover steady across `canvas` and floating labels:** Enabling
+    `pointer-events: auto` on a floating label causes moving the mouse onto it
+    to fire `canvas` `pointerleave`. Skip resetting pointer NDC when
+    `label.contains(e.relatedTarget)` so hover does not drop and cursor parallax
+    does not drift. Forward the event on label `pointerleave` and refresh
+    pointer coordinates when `e.relatedTarget === canvas` so a label shifting
+    off a stationary cursor (without `pointermove`) stays accurate. Clear the
+    label-hovered flag on hide, focus change, state exit, and non-dragging mouse
+    moves.
+-   **Keep `aria-live` outside `inert` overlays:** Toggling `inert = true` while
+    hiding a label blocks keyboard focus on its button, but mutating text inside
+    an `inert` node silences `aria-live="polite"` when later revealed. Mount a
+    persistent visually hidden `aria-live="polite"` sibling outside the `inert`
+    container and update it on the hidden-to-visible transition.
+-   **Radial touch drag slop and single-pointer tracking:** Never accumulate
+    total offset (`clientY - downY`) on every `pointermove` (120 Hz digitizers
+    trip small thresholds on steady thumb drift), and avoid heavily
+    down-weighting vertical movement (which lets long vertical slides count as
+    taps). Track peak radial displacement
+    `Math.max(travel, Math.hypot(x - downX, y - downY))` (for example, 6 px
+    mouse, 12 px touch), lock onto one active `pointerId` and release pointer
+    capture on exit, and skip hover raycasts for non-mouse pointers so a hold
+    does not lift a 3D card away before `pointerup`. Keep fullscreen transition
+    overlays at a higher `renderOrder` than retracting lifted cards.
+
 ## Projective 3D Panorama Stages
 
 ### 1. Indoor Forced-Perspective Atrium Envelope vs. Monocular Disparity Warping
