@@ -385,15 +385,16 @@ antialiasing), keep ground-plane `polygonOffset` minimal, and keep
     complete uncompressed 2D mip chains (`mipCount === maxLevels`), leaving
     single-level, partial-chain, and compressed textures untouched.
 -   **Drain shaders per compile without `KHR_parallel_shader_compile`:** Many
-    mobile WebGL2 backends omit `KHR_parallel_shader_compile`. Queuing dozens
-    of `renderer.compile()` calls and reading `GL_LINK_STATUS` afterward causes
+    mobile WebGL2 backends omit `KHR_parallel_shader_compile`. Queuing dozens of
+    `renderer.compile()` calls and reading `GL_LINK_STATUS` afterward causes
     multi-second stalls and GPU watchdog resets. When the extension is absent,
     drain each newly compiled program immediately so the frame budget sees real
     link time, and yield every few texture uploads.
--   **Production guards and memory caps:** Set `renderer.debug.checkShaderErrors`
-    to `false` in production (Three.js `r174` calls `.trim()` on `null` info
-    logs and adds synchronous stalls). Skip multisampled HDR render targets on
-    mobile or `WEBGL_multisampled_render_to_texture` (keep SMAA), fall back to
+-   **Production guards and memory caps:** Set
+    `renderer.debug.checkShaderErrors` to `false` in production (Three.js `r174`
+    calls `.trim()` on `null` info logs and adds synchronous stalls). Skip
+    multisampled HDR render targets on mobile or
+    `WEBGL_multisampled_render_to_texture` (keep SMAA), fall back to
     `UnsignedByteType` without bloom when float and half-float color-buffer
     extensions are missing, and resize oversized mobile textures (e.g., 4096 to
     2048 px) and shadow maps (e.g., 2048 to 1024 px, doubling `normalBias`).
