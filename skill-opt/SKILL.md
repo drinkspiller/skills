@@ -14,14 +14,15 @@ gating powered by Google's Gemini models (or Anthropic, OpenAI, and OpenRouter).
 
 ## Architectural Principles
 
-1.  **Decoupled Optimization Roles (`/gemini-api` Standard):**
-    -   **Target Model (`gemini-flash-latest`):** Executes task rollouts with the candidate skill placed in the top-level `system_instruction` block (fallback chain: `gemini-3.8-flash` $\rightarrow$ `gemini-3.7-flash` $\rightarrow$ `gemini-3.6-flash`).
-    -   **Judge Model (`gemini-flash-lite-latest` / `gemini-flash-latest`):** Grades execution trajectories against two-tier rubrics using native JSON mode (`responseMimeType: "application/json"`).
-    -   **Optimizer Model (`gemini-pro-latest`):** Analyzes sanitized behavioral feedback and synthesizes surgical Markdown patches (fallback chain: `gemini-3.1-pro-preview` $\rightarrow$ `gemini-3.8-flash`).
+1.  **Decoupled Optimization Roles (Locked Ranked-List Selection):**
+    -   **Quota-Aware Locking:** At the start of each run, `sidecar/runner.py` probes each ranked model list top-down once, picks the best available model per role with `judge != target` (no self-judging), and locks them for the entire before/after comparison (no mid-eval fallback).
+    -   **Target Model (Gemini default):** `gemini-flash-latest`, `gemini-3.8-flash`, `gemini-3.5-flash-lite` (candidate skill passed via native `system_instruction`).
+    -   **Judge Model (Gemini default):** `gemini-pro-latest`, `gemini-3.8-flash`, `gemini-flash-latest` (strict JSON mode, always distinct from the locked target model).
+    -   **Optimizer Model (Gemini default):** `gemini-pro-latest`, `gemini-flash-latest`, `gemini-3.8-flash` (returns structured JSON anchor patches). For `--provider anthropic` or `--provider openai`, pass explicit `--target_models`, `--judge_models`, and `--optimizer_models`.
 2.  **Optimizer Feedback Boundary (Anti-Reward-Hacking):** The judge separates raw scoring evidence (`audit_rationale`, kept only in the report artifact) from sanitized `optimizer_feedback` (plain-language descriptions of the user-visible behavior gap, stripped of literal test regexes or keywords). Reflection consumes only `optimizer_feedback` so the optimizer never games tests by copying literal check strings into `SKILL.md`.
-3.  **Strict Validation Gating & Semantic Token Guards:** Candidate edits must pass YAML frontmatter/header checks, stay within a $\le 35\%$ whitespace-normalized token diff budget, respect the $\le 1.20$ token bloat cap, and achieve a multi-seed statistically significant improvement on held-out validation tasks with zero `[INVARIANT]` vetoes.
-4.  **Automated Transcript Harvesting (Zero-UUID):** Mines recent session logs across Antigravity, Claude Code, and Cursor for real developer corrections and tool errors without manual lookup.
-5.  **`/zoom-out` Plain-Language Communication:** All chat outputs—pre-flight test plans, 20-second progress bars, and final summaries—lead with a plain-English Bottom Line Up Front (BLUF), a compact ASCII mental model flow ($\le 5$ nodes), and a 3-Pillar breakdown (*The Problem*, *The Fix*, *The Result & Trade-Off*). Statistical proofs ($t$-scores, seed variance, diff ratios, raw scenario IDs) live in the background Proof-of-Verification (POV) artifact rather than cluttering chat.
+3.  **Strict Validation Gating & Non-Bypassable Guards:** Candidate edits use fence-aware anchor patches (`replace`, `insert_after`, `delete`) that protect YAML frontmatter and wrap only changed prose lines. They must keep at least 50% of headings, stay within a $\le 35\%$ whitespace-normalized token diff (`autojunk=False`), obey non-bypassable token/byte bounds ($0.65 \le R_{\text{tokens}} \le 1.20$, $R_{\text{bytes}} \le 1.25$), and achieve a strict held-out validation gain (`cand_val > best_val`) with zero per-task regressions and `train`-only reflection.
+4.  **Automated Transcript Harvesting (Antigravity):** Scans recent Antigravity compact transcripts (`~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl`, or `--brain_dir`) for explicit `read_file` skill loads, tool errors, and explicit user corrections without double-counting `transcript_full.jsonl`.
+5.  **`/zoom-out` Plain-Language Communication:** All chat outputs (pre-flight test plans, milestone progress bars, and final summaries) lead with a plain-English Bottom Line Up Front (BLUF), a compact ASCII mental model flow ($\le 5$ nodes), and a 3-Pillar breakdown (*The Problem*, *The Fix*, *The Result & Trade-Off*). Detailed diff ratios, rejected epoch notes, and raw scenario IDs live in the background report artifact rather than cluttering chat.
 
 --------------------------------------------------------------------------------
 
@@ -117,7 +118,7 @@ gating powered by Google's Gemini models (or Anthropic, OpenAI, and OpenRouter).
 ### Step 5: `/zoom-out` Final Report & Deployment Gate
 
 1.  **Write Formal Proof-of-Verification (POV) Artifact (`skillopt_report_<slug>.md`):**
-    Store all detailed technical evidence in the artifact file: sample sizes (`|D_train|`, `|D_val|`, $K$ seeds), Student's $t$ confidence intervals, `[INVARIANT]` veto audits, token growth ($R_{\text{tokens}}$) and semantic diff ratios, rejected epoch diagnostics, before/after trace comparisons, and the full unified diff.
+    Store all detailed technical evidence in the artifact file: sample sizes (`|D_train|`, `|D_val|`), locked model IDs, per-task pass/fail outcomes, token growth ($R_{\text{tokens}}$) and semantic diff ratios, rejected epoch diagnostics, and the full unified diff.
 2.  **Render `/zoom-out` Summary in Chat (<350 Words, Scannable in <15s):**
     Keep the in-chat summary high-level, plain-language, and free of statistical clutter:
     -   **Bottom Line Up Front (Plain English):** 1–2 sentences stating what changed in the skill and the overall validation pass-rate improvement (e.g., *"Updated `git-release` so the agent always runs tests before creating a tag and verifies a clean working tree. Held-out pass rate improved from **33% to 100%** (+67% over baseline) with zero regressions."*).
@@ -131,7 +132,7 @@ gating powered by Google's Gemini models (or Anthropic, OpenAI, and OpenRouter).
         -   **The Result & Trade-Off:** What improves in day-to-day usage, confirming all existing guardrails held (`0 safety/invariant regressions`) and showing net line change (e.g., `+8 lines, -2 lines`).
     -   **Before vs. After Scorecard Table:** Render a clean Markdown table in chat with plain-English capability rows:
         `Capability | Before | After | Status`
-    -   **What You Can Safely Ignore Right Now:** A 1-line link to `skillopt_report_<slug>.md` for the multi-seed confidence math, rejected epoch notes, and raw unified diff.
+    -   **What You Can Safely Ignore Right Now:** A 1-line link to `skillopt_report_<slug>.md` for per-task results, rejected epoch notes, and the raw unified diff.
 3.  **Deployment Gate (`ask_question`):**
     -   If running in `dry-run` mode, stop after presenting the baseline `/zoom-out` scorecard and ask if the user wants to launch optimization epochs.
     -   Otherwise, prompt via `ask_question`:
@@ -143,10 +144,8 @@ gating powered by Google's Gemini models (or Anthropic, OpenAI, and OpenRouter).
 
 --------------------------------------------------------------------------------
 
-### Step 6: In-Place Source Update & Snapshot Backup
+### Step 6: Delivery & Rollback
 
-1.  When approved for in-place deployment:
-    -   Create a timestamped backup snapshot (`SKILL.md.bak_YYYYMMDD_HHMM`) alongside the target file.
-    -   Write `best_skill.md` to the target path and verify valid YAML frontmatter and Markdown formatting.
-2.  **One-Step Rollback Recovery:** If post-deployment regressions occur, restore via `cp <target_dir>/SKILL.md.bak_YYYYMMDD_HHMM <target_path>` and confirm restoration in chat.
-3.  Conclude with a clickable `file://` link to the updated skill file and the backup snapshot path.
+1.  In `--mode run`, `sidecar/runner.py` commits accepted updates onto a new local branch (`skillopt/<skill>-<YYYYMMDD-HHMMSS>`) inside an isolated `git worktree` (leaving the active working tree untouched). If the skill is outside Git or has uncommitted/untracked changes, it writes the candidate to `~/.skillopt/staging/<skill>/SKILL.md` instead.
+2.  **Review & Apply:** Inspect `git diff main..skillopt/<skill>-<stamp>` and merge or open a PR when satisfied (or copy from `~/.skillopt/staging/<skill>/SKILL.md` after saving a backup).
+3.  **One-Step Rollback:** Delete the unmerged `skillopt/<skill>-<stamp>` branch (`git branch -D ...`) or discard the staged file under `~/.skillopt/staging/<skill>/`.
