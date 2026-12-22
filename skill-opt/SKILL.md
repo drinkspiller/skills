@@ -82,35 +82,27 @@ gating powered by Google's Gemini models (or Anthropic, OpenAI, and OpenRouter).
             -   `"(Recommended) Launch full optimization with this test matrix"`
             -   `"Run baseline dry-run only (score current skill without editing)"`
             -   `"Customize test scenarios, assertions, or model provider"`
-3.  **Generate Self-Contained `/gemini-api` Harness (`run_optimizer.py`):**
-    Write `skills/seed_skill.md`, `tasks/train.jsonl`, `tasks/val.jsonl`, and `run_optimizer.py` in the scratch directory using Python 3 standard library modules (`urllib.request`, `concurrent.futures`, `json`, `re`, `difflib`):
-    -   **`/gemini-api` Payload & Fallback Architecture:**
-        -   Endpoint: `https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent?key={API_KEY}`.
-        -   **Top-Level `system_instruction`:** Pass the candidate `SKILL.md` text inside `payload["system_instruction"] = {"parts": [{"text": skill_text}]}`—never concatenate skill instructions into `contents`.
-        -   **Native JSON Mode on Judge Calls:** Set `payload["generationConfig"]["responseMimeType"] = "application/json"` on all judge calls so the judge deterministically returns `{"passed": bool, "invariant_veto": bool, "score": float, "optimizer_feedback": str, "audit_rationale": str}`.
-        -   **Hierarchical Model Fallback & Backoff:**
-            -   Target role: `gemini-flash-latest` $\rightarrow$ `["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash"]`.
-            -   Judge role: `gemini-flash-lite-latest` $\rightarrow$ `["gemini-flash-latest", "gemini-3.8-flash"]`.
-            -   Optimizer role: `gemini-pro-latest` $\rightarrow$ `["gemini-3.1-pro-preview", "gemini-3.8-flash"]`.
-            -   On HTTP `404` or `503`, immediately break to the next fallback model. On HTTP `429` or timeout (`timeout=90`), sleep `2 ** attempt` seconds. Guard `candidates[0].content.parts` and log `finishReason` if empty.
+3.  **Run the Shared Clean-Room Helper (`sidecar/runner.py` + `sidecar/core.py`):**
+    Invoke the bundled standard-library runner instead of generating a throwaway `run_optimizer.py` script:
+    -   **REST Transport & Model Locking:**
+        -   Gemini uses `https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent` with the `x-goog-api-key` request header (never `?key=` in the URL). OpenAI-compatible endpoints honor `OPENAI_BASE_URL`.
+        -   **Top-Level `system_instruction`:** Pass the candidate `SKILL.md` text via the provider's native system field (`system_instruction` for Gemini, `system` for Anthropic, `role: "system"` for OpenAI).
+        -   **Strict JSON Judging:** Use `responseMimeType: "application/json"` (plus `responseSchema` on Gemini) and parse with `JSONDecoder.raw_decode` (dict-only, strict boolean `passed`, finite `0..1` `score`, and required non-empty `optimizer_feedback` on failures with no fallback to `audit_rationale`).
+        -   **Quota-Aware Ranked-List Locking (No Mid-Eval Fallback):** Probe ranked `--target_models`, `--judge_models`, and `--optimizer_models` lists top-down once at run start, pick the best available model per role with `judge != target` (no self-judging), and lock them for the entire before/after comparison. Retry transient errors only on the same pinned model and fail closed on empty replies or exhausted quota.
         -   **Concurrent Batch Rollouts:** Execute task rollouts and judge calls in parallel using `concurrent.futures.ThreadPoolExecutor(max_workers=5)`.
-    -   **Algorithmic Safety & Statistical Gating Modules:**
-        -   **Pre-Flight Key Probe:** Verify API connectivity before starting rollouts; halt cleanly on `400`/`401`/`403`.
-        -   **Deflated Baseline Shield:** Re-measure baseline if initial validation score is `< 0.500` or if transport errors occur; abort if repeated baselines diverge by `> 0.200`.
-        -   **Optimizer Feedback Boundary:** Strip raw `eval_criteria` regexes and internal check strings from reflection prompts; pass only the judge's plain-language `optimizer_feedback` descriptions of the behavioral failure.
-        -   **Whitespace-Normalized Semantic Token Diff Guard (`clip <= 0.35`):** Compute `1.0 - SequenceMatcher(None, base_tokens, cand_tokens).ratio()` on whitespace-split tokens (`re.split(r"\s+", text.strip())`) so 80-column Markdown wrapping does not trigger false rejections. Reject mutations with token diff ratio `> 0.35` or broken YAML frontmatter/headers.
-        -   **Anti-Verbosity Token Bloat Guard:** Reject candidates where $R_{\text{tokens}} = \text{Tokens}(\text{cand}) / \text{Tokens}(\text{seed}) > 1.20$ unless validation score improves by $\ge +0.150$ with zero invariant vetoes.
-        -   **Heuristic Step Sizing (`lr_autonomous`):** Use structural additions when baseline validation $< 0.70$, and minimal surgical phrasing edits when baseline $\ge 0.70$.
-        -   **Multi-Seed Statistical Gate ($K \ge 3$ seeds):** Promote a candidate if and only if $\text{LB}(S_{\text{cand}}) = \bar{S}_{\text{cand}} - t_{0.10, K-1} \cdot \frac{s_{\text{cand}}}{\sqrt{K}} > \bar{S}_{\text{baseline}}$ and $\forall k \in [1, K], \text{Vetoes}_k = 0$. Record any rejected epoch candidates and their rejection reasons in `skillopt_report.json`.
+    -   **Built-In Safety & Gating Modules (`sidecar/core.py`):**
+        -   **Mixed Deterministic Hash-Split:** Stratifies corrections and tool errors across `train` and `val`; fails closed on empty splits or duplicate task IDs.
+        -   **Saturation Statuses:** Exits early as `CONVERGED` (both 100%), `VAL_SATURATED` (`val` 100%), or `TRAIN_SATURATED` (`train` 100%).
+        -   **Train-Only Reflection & Step Sizing:** Sends only failing `train` `optimizer_feedback` to the optimizer and sizes edits from the current `train` pass rate (never `val`).
+        -   **Anchor Patching & Non-Bypassable Guards:** Applies unique `replace` / `insert_after` / `delete` ops to the Markdown body only (protecting YAML frontmatter and wrapping only changed lines). Rejects `diff_ratio > 0.35` (`autojunk=False`), `token_ratio > 1.20` or `< 0.65`, `byte_ratio > 1.25`, or `< 50%` header retention.
+        -   **Strict Monotonic Gate & Safe Delivery:** Accepts a candidate only when `cand_val > best_val`, `cand_train >= best_train`, and zero tasks regress. Commits Git updates inside an isolated `git worktree` after checking live SHA-256 so the active working tree stays untouched.
 
 --------------------------------------------------------------------------------
 
-### Step 4: Background Execution & `/zoom-out` Progress Updates
+### Step 4: Background Execution & Reactive Wakeup
 
-1.  Launch `run_optimizer.py` in the background using `run_command` with `WaitMsBeforeAsync: 5000` and `NotificationTimeoutSeconds: 20`.
-2.  Concurrently arm a 20-second conditional timer via `schedule(DurationSeconds=20, TimerCondition="<task-id>", Prompt="Check optimizer progress and emit a progress bar update")`.
-3.  **`/zoom-out` 20-Second Progress Format:**
-    On each 20-second wakeup while the task is running, inspect the log (`view_file` or `manage_task status`), re-arm the 20-second `schedule` timer in the same turn, and output a concise, plain-language update using the global **20-block unbracketed progress bar**:
+1.  Launch `python3 sidecar/runner.py --mode <run|dry-run|harvest>` in the background using `run_command` with `WaitMsBeforeAsync: 10000` and `NotificationTimeoutSeconds: 120`.
+2.  **Do not poll:** Wait for the completion notification instead of arming a recurring `schedule` timer or polling `manage_task status`. Emit a concise progress bar update when launching and when reporting results:
 
     ```markdown
     `▓▓▓▓▓▓▓▓▓▓▓▓░░░░░░░░ 60%` (Task 2 of 3: Epoch 1 Validation — 10/16 scenarios)

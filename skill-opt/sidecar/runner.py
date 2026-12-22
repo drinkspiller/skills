@@ -1,853 +1,691 @@
 #!/usr/bin/env python3
-"""SkillOpt Sleep — Automated Nightly Skill Optimization Runner for Antigravity & Agent Workspaces.
+"""SkillOpt Sleep: clean-room skill optimizer for Antigravity workspaces.
 
-Discovers skills, harvests session transcript friction, synthesizes plain-English problem
-statements with concrete examples, and optimizes instructions across validation-gated epochs
-using /gemini-api conventions, an Optimizer Feedback Boundary, and /zoom-out reporting.
-Delivers updates adaptively via Git branches/Draft PRs or local staging directories.
+Uses the shared stdlib-only `core.py` module with an injectable REST model
+caller (Gemini via `x-goog-api-key`, Anthropic, or OpenAI / `OPENAI_BASE_URL`),
+quota-aware ranked-list model locking (no mid-eval fallback, no self-judging),
+and isolated `git worktree` delivery with live SHA-256 verification.
 """
 
 from __future__ import annotations
 
 import argparse
-import concurrent.futures
+from collections.abc import Mapping, Sequence
 import datetime
-import difflib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
+from typing import Any
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+
+# Allow running both as `python3 sidecar/runner.py` and as an imported module.
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+  sys.path.insert(0, str(_THIS_DIR))
+
+import core  # pylint: disable=g-import-not-at-top
+
+DEFAULT_GEMINI_TARGETS = (
+    "gemini-flash-latest",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+)
+DEFAULT_GEMINI_JUDGES = (
+    "gemini-pro-latest",
+    "gemini-3.8-flash",
+    "gemini-flash-latest",
+)
+DEFAULT_GEMINI_OPTIMIZERS = (
+    "gemini-pro-latest",
+    "gemini-flash-latest",
+    "gemini-3.8-flash",
+)
+
+_ENV_ASSIGN_RE = re.compile(
+    r"^(?:export\s+)?([A-Z0-9_]+)\s*=\s*([\"']?)(.*?)\2\s*(?:#.*)?$"
+)
+_SKILL_REF_RE = re.compile(r"(?:skills/|_agents/skills/)([\w-]+)/SKILL\.md")
+_CORRECTION_RE = re.compile(
+    r"\b(?:not what i meant|don't do that|that's wrong|fix this|undo|redo|"
+    r"revert|incorrect|too complex|obtuse|broken)\b",
+    re.IGNORECASE,
+)
+_METADATA_RE = re.compile(
+    r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.DOTALL
+)
+_SYSTEM_MSG_RE = re.compile(r"<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>", re.DOTALL)
+_USER_REQ_RE = re.compile(r"</?USER_REQUEST>")
 
 
-def call_llm(
-    prompt: str,
-    model: str = "gemini-flash-latest",
-    system_instruction: Optional[str] = None,
-    temperature: float = 0.2,
-    json_mode: bool = False,
-    max_retries: int = 3,
-) -> Optional[str]:
-  """Calls LLM provider (Gemini, Anthropic, OpenAI) via standard environment variables."""
-  # 1. Google Gemini API (/gemini-api conventions with fallback chain)
-  gemini_key = os.environ.get("GEMINI_API_KEY")
-  if gemini_key:
-    fallback_map = {
-        "gemini-flash-latest": [
-            "gemini-3.8-flash",
-            "gemini-3.7-flash",
-            "gemini-3.6-flash",
-        ],
-        "gemini-flash-lite-latest": [
-            "gemini-flash-latest",
-            "gemini-3.8-flash",
-            "gemini-3.7-flash",
-        ],
-        "gemini-pro-latest": ["gemini-3.1-pro-preview", "gemini-flash-latest"],
-    }
-    candidates = [model] + fallback_map.get(model, ["gemini-flash-latest"])
-    headers = {"Content-Type": "application/json"}
+def read_env_or_profile(
+    var_name: str,
+    profile_paths: Sequence[Path] | None = None,
+) -> str:
+  """Reads an env var, falling back to uncommented shell-profile assignments."""
+  value = os.environ.get(var_name, "").strip()
+  if value:
+    return value
+  paths = profile_paths if profile_paths is not None else (
+      Path.home() / ".bashrc",
+      Path.home() / ".profile",
+      Path.home() / ".zshrc",
+  )
+  for path in paths:
+    if not path.is_file():
+      continue
+    try:
+      for raw_line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+          continue
+        match = _ENV_ASSIGN_RE.match(line)
+        if match and match.group(1) == var_name and match.group(3):
+          return match.group(3).strip()
+    except OSError:
+      continue
+  return ""
 
-    for candidate in candidates:
-      api_url = (
-          f"https://generativelanguage.googleapis.com/v1beta/models/{candidate}:generateContent?key={gemini_key}"
+
+def _post_json(
+    url: str,
+    payload: Mapping[str, Any],
+    headers: Mapping[str, str],
+    *,
+    timeout: int = 90,
+    max_retries: int = 2,
+    secrets: Sequence[str] = (),
+) -> dict[str, Any]:
+  """POSTs JSON with bounded retry on transient errors and redacted failures."""
+  body = json.dumps(payload).encode("utf-8")
+  last_msg = "unknown error"
+  last_retryable = False
+  last_quota = False
+  for attempt in range(1, max_retries + 1):
+    req = urllib.request.Request(
+        url, data=body, headers=dict(headers), method="POST"
+    )
+    try:
+      with urllib.request.urlopen(req, timeout=timeout) as resp:
+        parsed = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(parsed, dict):
+          raise core.ModelCallError("Provider returned non-object JSON.")
+        return parsed
+    except urllib.error.HTTPError as e:
+      last_quota = e.code == 429
+      last_retryable = e.code in (500, 502, 503, 504)
+      last_msg = core.redact_secrets(
+          f"HTTP {e.code}: {e.reason}", extra_secrets=secrets
       )
-      gen_config: Dict[str, Any] = {"temperature": temperature}
-      if json_mode:
-        gen_config["responseMimeType"] = "application/json"
+      if not last_retryable or attempt == max_retries:
+        break
+      time.sleep(2**attempt)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+      last_retryable = True
+      last_msg = core.redact_secrets(str(e), extra_secrets=secrets)[:240]
+      if attempt == max_retries:
+        break
+      time.sleep(2**attempt)
+  raise core.ModelCallError(
+      last_msg, retryable=last_retryable, quota_exhausted=last_quota
+  )
 
-      payload: Dict[str, Any] = {
+
+def make_rest_caller(provider: str = "gemini") -> core.ModelCaller:
+  """Builds a single-provider, no-fallback REST `core.ModelCaller`."""
+  if provider == "gemini":
+    api_key = read_env_or_profile("GEMINI_API_KEY")
+    if not api_key:
+      raise core.ModelCallError("GEMINI_API_KEY is not set.")
+
+    def _call_gemini(
+        *,
+        model: str,
+        prompt: str,
+        system_instruction: str | None = None,
+        temperature: float = 0.2,
+        json_mode: bool = False,
+        response_schema: Mapping[str, Any] | None = None,
+    ) -> str:
+      url = (
+          "https://generativelanguage.googleapis.com/v1beta/models/"
+          f"{model}:generateContent"
+      )
+      gen_cfg: dict[str, Any] = {"temperature": temperature}
+      if json_mode:
+        gen_cfg["responseMimeType"] = "application/json"
+      if response_schema is not None:
+        gen_cfg["responseSchema"] = dict(response_schema)
+      payload: dict[str, Any] = {
           "contents": [{"parts": [{"text": prompt}]}],
-          "generationConfig": gen_config,
+          "generationConfig": gen_cfg,
       }
       if system_instruction:
         payload["system_instruction"] = {
             "parts": [{"text": system_instruction}]
         }
+      data = _post_json(
+          url,
+          payload,
+          {
+              "Content-Type": "application/json",
+              "x-goog-api-key": api_key,
+          },
+          secrets=(api_key,),
+      )
+      cands = data.get("candidates") or []
+      if not cands:
+        raise core.ModelCallError(f"Gemini {model} returned no candidates.")
+      parts = cands[0].get("content", {}).get("parts") or []
+      text = "".join(str(p.get("text", "")) for p in parts).strip()
+      if not text:
+        raise core.ModelCallError(f"Gemini {model} returned an empty reply.")
+      return text
 
-      data_bytes = json.dumps(payload).encode("utf-8")
-      for attempt in range(1, max_retries + 1):
-        req = urllib.request.Request(api_url, data=data_bytes, headers=headers)
-        try:
-          with urllib.request.urlopen(req, timeout=90) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            cands = data.get("candidates", [])
-            if cands:
-              parts = cands[0].get("content", {}).get("parts", [])
-              text = "".join(p.get("text", "") for p in parts).strip()
-              if text:
-                return text
-        except urllib.error.HTTPError as e:
-          print(
-              f"Gemini API ({candidate}) HTTP {e.code}: {e.reason}",
-              file=sys.stderr,
-          )
-          if e.code in (404, 503):
-            break
-          time.sleep(2**attempt)
-        except Exception as e:
-          print(
-              f"Gemini API ({candidate}) attempt {attempt} failed: {e}",
-              file=sys.stderr,
-          )
-          time.sleep(2**attempt)
+    return _call_gemini
 
-  # 2. Anthropic API
-  anthropic_key = os.environ.get("ANTHROPIC_API_KEY")
-  if anthropic_key:
-    api_url = "https://api.anthropic.com/v1/messages"
-    headers = {
-        "x-api-key": anthropic_key,
-        "anthropic-version": "2023-06-01",
-        "content-type": "application/json",
-    }
-    payload = {
-        "model": model if "claude" in model else "claude-3-7-sonnet-20250219",
-        "max_tokens": 4096,
-        "temperature": temperature,
-        "messages": [{"role": "user", "content": prompt}],
-    }
-    if system_instruction:
-      payload["system"] = system_instruction
-    req = urllib.request.Request(
-        api_url, data=json.dumps(payload).encode("utf-8"), headers=headers
-    )
-    try:
-      with urllib.request.urlopen(req, timeout=90) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-        return data["content"][0]["text"]
-    except Exception as e:
-      print(f"Anthropic API call failed: {e}", file=sys.stderr)
+  if provider == "anthropic":
+    api_key = read_env_or_profile("ANTHROPIC_API_KEY")
+    if not api_key:
+      raise core.ModelCallError("ANTHROPIC_API_KEY is not set.")
 
-  # 3. OpenAI API
-  openai_key = os.environ.get("OPENAI_API_KEY")
-  if openai_key:
-    api_url = "https://api.openai.com/v1/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {openai_key}",
-        "Content-Type": "application/json",
-    }
-    messages = []
-    if system_instruction:
-      messages.append({"role": "system", "content": system_instruction})
-    messages.append({"role": "user", "content": prompt})
-    payload = {
-        "model": model if ("gpt" in model or "o3" in model) else "gpt-4o",
-        "temperature": temperature,
-        "messages": messages,
-    }
-    if json_mode:
-      payload["response_format"] = {"type": "json_object"}
-    req = urllib.request.Request(
-        api_url, data=json.dumps(payload).encode("utf-8"), headers=headers
-    )
-    try:
-      with urllib.request.urlopen(req, timeout=90) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-        return data["choices"][0]["message"]["content"]
-    except Exception as e:
-      print(f"OpenAI API call failed: {e}", file=sys.stderr)
+    def _call_anthropic(
+        *,
+        model: str,
+        prompt: str,
+        system_instruction: str | None = None,
+        temperature: float = 0.2,
+        json_mode: bool = False,
+        response_schema: Mapping[str, Any] | None = None,
+    ) -> str:
+      del json_mode, response_schema
+      payload: dict[str, Any] = {
+          "model": model,
+          "max_tokens": 4096,
+          "temperature": temperature,
+          "messages": [{"role": "user", "content": prompt}],
+      }
+      if system_instruction:
+        payload["system"] = system_instruction
+      data = _post_json(
+          "https://api.anthropic.com/v1/messages",
+          payload,
+          {
+              "x-api-key": api_key,
+              "anthropic-version": "2023-06-01",
+              "content-type": "application/json",
+          },
+          secrets=(api_key,),
+      )
+      blocks = data.get("content") or []
+      text = "".join(str(b.get("text", "")) for b in blocks).strip()
+      if not text:
+        raise core.ModelCallError(f"Anthropic {model} returned an empty reply.")
+      return text
 
-  print(
-      "ERROR: No valid LLM API key detected (GEMINI_API_KEY, ANTHROPIC_API_KEY,"
-      " or OPENAI_API_KEY).",
-      file=sys.stderr,
-  )
-  return None
+    return _call_anthropic
 
+  if provider == "openai":
+    api_key = read_env_or_profile("OPENAI_API_KEY")
+    if not api_key:
+      raise core.ModelCallError("OPENAI_API_KEY is not set.")
+    base_url = (
+        read_env_or_profile("OPENAI_BASE_URL") or "https://api.openai.com/v1"
+    ).rstrip("/")
 
-def compute_semantic_diff_ratio(base_text: str, candidate_text: str) -> float:
-  """Measures whitespace-normalized token edit distance."""
-  base_tokens = [w for w in re.split(r"\s+", base_text.strip()) if w]
-  cand_tokens = [w for w in re.split(r"\s+", candidate_text.strip()) if w]
-  if not base_tokens:
-    return 1.0 if cand_tokens else 0.0
-  return 1.0 - difflib.SequenceMatcher(None, base_tokens, cand_tokens).ratio()
+    def _call_openai(
+        *,
+        model: str,
+        prompt: str,
+        system_instruction: str | None = None,
+        temperature: float = 0.2,
+        json_mode: bool = False,
+        response_schema: Mapping[str, Any] | None = None,
+    ) -> str:
+      del response_schema
+      messages: list[dict[str, str]] = []
+      if system_instruction:
+        messages.append({"role": "system", "content": system_instruction})
+      messages.append({"role": "user", "content": prompt})
+      payload: dict[str, Any] = {
+          "model": model,
+          "temperature": temperature,
+          "messages": messages,
+      }
+      if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+      data = _post_json(
+          f"{base_url}/chat/completions",
+          payload,
+          {
+              "Authorization": f"Bearer {api_key}",
+              "Content-Type": "application/json",
+          },
+          secrets=(api_key,),
+      )
+      choices = data.get("choices") or []
+      text = (
+          str(choices[0].get("message", {}).get("content") or "").strip()
+          if choices
+          else ""
+      )
+      if not text:
+        raise core.ModelCallError(f"OpenAI {model} returned an empty reply.")
+      return text
+
+    return _call_openai
+
+  raise ValueError(f"Unsupported provider: {provider!r}")
 
 
 def clean_error_content(raw_content: str) -> str:
-  """Extracts meaningful error message from tool execution output, stripping metadata headers."""
-  if "Encountered error in tool execution:" in raw_content:
-    return raw_content.split("Encountered error in tool execution:", 1)[1].strip()
-  if "Traceback (most recent call last):" in raw_content:
-    parts = raw_content.split("Traceback (most recent call last):", 1)
-    lines = [l.strip() for l in parts[1].splitlines() if l.strip()]
-    return "\n".join(lines[-3:]) if lines else raw_content.strip()
-  cleaned = re.sub(r"^(Created At:.*?(?:File Path:.*?`|output:.*?`|\n\n))", "", raw_content, flags=re.DOTALL)
-  cleaned = re.sub(r"Created At:[^\n]+\n?", "", cleaned)
-  cleaned = re.sub(r"Completed At:[^\n]+\n?", "", cleaned)
-  cleaned = re.sub(r"File Path:[^\n]+\n?", "", cleaned)
-  return cleaned.strip() or raw_content.strip()
+  """Extracts a concise, secret-redacted error message."""
+  cleaned = _SYSTEM_MSG_RE.sub("", raw_content)
+  if "Encountered error in tool execution:" in cleaned:
+    cleaned = cleaned.split("Encountered error in tool execution:", 1)[1]
+  elif "Traceback (most recent call last):" in cleaned:
+    tail = cleaned.split("Traceback (most recent call last):", 1)[1]
+    lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+    cleaned = "\n".join(lines[-3:]) if lines else cleaned
+  return core.redact_secrets(cleaned.strip())[:300]
 
 
 def clean_user_correction(raw_prompt: str) -> str:
-  """Cleans user correction text by stripping XML wrappers and metadata blocks."""
-  cleaned = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", raw_prompt, flags=re.DOTALL)
-  cleaned = re.sub(r"</?USER_REQUEST>", "", cleaned)
-  cleaned = re.sub(r"@\[Quote\]", "", cleaned)
+  """Strips system/metadata wrappers and redacts secrets from a user prompt."""
+  cleaned = _SYSTEM_MSG_RE.sub("", raw_prompt)
+  cleaned = _METADATA_RE.sub("", cleaned)
+  cleaned = _USER_REQ_RE.sub("", cleaned)
   cleaned = re.sub(r"\s+", " ", cleaned).strip()
-  return cleaned or raw_prompt.strip()
+  return core.redact_secrets(cleaned)[:300]
 
 
-def harvest_friction(lookback_hours: int = 48) -> Dict[str, Dict[str, Any]]:
-  """Probes standard agent transcript locations for friction turns."""
-  search_dirs = [
+def _extract_loaded_skills(step: Mapping[str, Any]) -> set[str]:
+  """Extracts skill names from explicit file-read tool calls in a step."""
+  found: set[str] = set()
+  for call in step.get("tool_calls") or []:
+    if not isinstance(call, dict):
+      continue
+    args = call.get("args") or {}
+    if isinstance(args, dict):
+      for value in args.values():
+        if isinstance(value, str):
+          for match in _SKILL_REF_RE.finditer(value):
+            found.add(match.group(1))
+  return found
+
+
+def harvest_friction(
+    lookback_hours: int = 48,
+    search_dirs: Sequence[Path] | None = None,
+) -> dict[str, dict[str, list[str]]]:
+  """Scans Antigravity compact transcripts without double-counting."""
+  dirs = search_dirs if search_dirs is not None else (
       Path.home() / ".gemini" / "antigravity" / "brain",
-      Path.home() / ".claude" / "projects",
-      Path.home() / ".claude" / "transcripts",
-      Path.home() / ".cursor",
-      Path.cwd() / ".sessions",
-      Path.cwd() / "logs",
-  ]
+  )
+  cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
+      hours=lookback_hours
+  )
+  friction_map: dict[str, dict[str, list[str]]] = {}
+  seen_files: set[Path] = set()
 
-  cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=lookback_hours)
-  friction_map: Dict[str, Dict[str, Any]] = {}
-  correction_keywords = [
-      "not what i meant", "don't do that", "that's wrong", "fix this",
-      "stop", "undo", "redo", "revert", "failed", "incorrect",
-      "too complex", "obtuse", "error", "broken"
-  ]
-
-  for base_dir in search_dirs:
+  for base_dir in dirs:
     if not base_dir.exists():
       continue
-    for log_path in base_dir.glob("**/*.jsonl"):
+    for log_path in base_dir.glob("*/.system_generated/logs/transcript.jsonl"):
+      resolved = log_path.resolve()
+      if resolved in seen_files or log_path.name == "transcript_full.jsonl":
+        continue
+      seen_files.add(resolved)
       try:
-        mtime = datetime.datetime.fromtimestamp(log_path.stat().st_mtime, tz=datetime.timezone.utc)
+        mtime = datetime.datetime.fromtimestamp(
+            log_path.stat().st_mtime, tz=datetime.timezone.utc
+        )
         if mtime < cutoff:
           continue
-        with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
-          prev_model = False
-          skills_referenced = set()
-          errors = []
-          corrections = []
-          for line in f:
-            line = line.strip()
-            if not line:
+        active_skills: set[str] = set()
+        with log_path.open("r", encoding="utf-8", errors="ignore") as f:
+          for raw_line in f:
+            raw_line = raw_line.strip()
+            if not raw_line:
               continue
-            step = json.loads(line)
-            content = step.get("content", "")
+            try:
+              step = json.loads(raw_line)
+            except json.JSONDecodeError:
+              continue
+            if not isinstance(step, dict):
+              continue
             step_type = step.get("type", "")
-            source = step.get("source", "")
-
-            for m in re.finditer(r"(?:skills/|_agents/skills/|run_skill\s+)([\w-]+)", content):
-              skills_referenced.add(m.group(1))
-
-            if step.get("status") == "ERROR" or "Encountered error in tool execution" in content:
+            if step_type == "SYSTEM_MESSAGE":
+              continue
+            if step_type == "PLANNER_RESPONSE":
+              loaded = _extract_loaded_skills(step)
+              if loaded:
+                active_skills = loaded
+              continue
+            content = step.get("content", "")
+            if not isinstance(content, str):
+              continue
+            if step_type == "ERROR_MESSAGE" or (
+                step.get("status") == "ERROR"
+                or "Encountered error in tool execution" in content
+            ):
               cleaned = clean_error_content(content)
-              if cleaned:
-                errors.append(cleaned[:300])
-
-            if step_type == "USER_INPUT" and source == "USER_EXPLICIT" and prev_model:
-              if any(k in content.lower() for k in correction_keywords):
-                cleaned_corr = clean_user_correction(content)
-                if cleaned_corr:
-                  corrections.append(cleaned_corr[:300])
-
-            prev_model = (source == "MODEL")
-
-          for s in skills_referenced:
-            if s not in friction_map:
-              friction_map[s] = {"errors": [], "corrections": []}
-            friction_map[s]["errors"].extend(errors)
-            friction_map[s]["corrections"].extend(corrections)
-      except Exception:
+              if cleaned and len(active_skills) == 1:
+                skill = next(iter(active_skills))
+                friction_map.setdefault(
+                    skill, {"errors": [], "corrections": []}
+                )["errors"].append(cleaned)
+            elif step_type == "USER_INPUT":
+              source = step.get("source")
+              if source is not None and source != "USER_EXPLICIT":
+                continue
+              if content.lstrip().startswith("<SYSTEM_MESSAGE>"):
+                continue
+              cleaned_corr = clean_user_correction(content)
+              if (
+                  cleaned_corr
+                  and len(active_skills) == 1
+                  and _CORRECTION_RE.search(cleaned_corr)
+              ):
+                skill = next(iter(active_skills))
+                friction_map.setdefault(
+                    skill, {"errors": [], "corrections": []}
+                )["corrections"].append(cleaned_corr)
+      except (OSError, ValueError):
         continue
-
   return friction_map
 
 
-def synthesize_friction_summary(
+def discover_skill_paths(search_roots: Sequence[Path]) -> list[Path]:
+  """Discovers SKILL.md files across roots, deduplicating resolved symlinks."""
+  seen: set[Path] = set()
+  discovered: list[Path] = []
+  for root in search_roots:
+    if not root.exists():
+      continue
+    for path in sorted(root.glob("**/SKILL.md")):
+      resolved = path.resolve()
+      if resolved not in seen:
+        seen.add(resolved)
+        discovered.append(resolved)
+  return discovered
+
+
+def build_tasks(
     skill_name: str,
-    friction: Dict[str, Any],
-    model: str = "gemini-flash-latest",
-) -> str:
-  """Synthesizes raw friction into concise, plain-English bullets with concrete examples."""
-  corrections = friction.get("corrections", [])
-  errors = friction.get("errors", [])
-  if not corrections and not errors:
-    return "- No specific session friction recorded."
-
-  corr_snippets = [f"- User pushback: {c[:250]}" for c in corrections[:5]]
-  err_snippets = [f"- Tool failure: {e[:250]}" for e in errors[:5]]
-
-  prompt = f"""You are an expert technical editor applying /zoom-out plain-language principles. Summarize the observed developer friction and failure modes for the agent skill '{skill_name}' based on the following session logs.
-
-Produce 2 to 4 concise, plain-English bullet points focusing on what went wrong and why it mattered.
-For each friction point:
-1. Provide a bold title and a 1-2 sentence plain-language explanation of the failure mode and its operational impact.
-2. Provide a 1-sentence indented '*Example*:' sub-bullet giving a concrete, clean illustration of what was attempted vs what failed, without dumping raw JSON, XML tags, or internal IDs.
-
-Format exactly as:
-- **<Title>**: <Plain-English Description>
-  *Example*: <Concrete illustration>
-
-CRITICAL RULES:
-- Do NOT dump raw JSON, XML tags, or internal UUIDs.
-- Avoid academic or ML jargon; write clear, direct software engineering prose.
-- Return ONLY the formatted bullet points:
-
-Developer Pushback:
-{chr(10).join(corr_snippets)}
-
-Tool Errors:
-{chr(10).join(err_snippets)}"""
-
-  summary = call_llm(prompt, model=model, temperature=0.1)
-  return summary.strip() if summary else "- Evaluated against boundary edge cases and robustness criteria."
-
-
-def evaluate_skill(
+    friction: Mapping[str, Sequence[str]],
     skill_content: str,
-    eval_tasks: List[Dict[str, Any]],
-    model: str = "gemini-flash-latest",
-    max_workers: int = 5,
-) -> Tuple[float, float, List[Dict[str, Any]]]:
-  """Evaluates skill instructions concurrently using system_instruction and Optimizer Feedback Boundary."""
-  runner_system = (
-      "You are acting as an AI coding agent following these system skill"
-      f" instructions:\n\n{skill_content}"
+) -> list[dict[str, Any]]:
+  """Builds a stratified mixed hash-split task list from friction + rules."""
+  raw: list[dict[str, Any]] = []
+  for i, corr in enumerate(list(friction.get("corrections", ()))[:4], start=1):
+    raw.append({
+        "id": f"{skill_name}_corr_{i}",
+        "category": "correction",
+        "query": f"How should the agent handle: {corr[:100]}?",
+        "description": f"Avoid the corrected failure mode: {corr[:160]}",
+    })
+  for i, err in enumerate(list(friction.get("errors", ()))[:4], start=1):
+    raw.append({
+        "id": f"{skill_name}_err_{i}",
+        "category": "error",
+        "query": f"What precaution prevents this failure: {err[:100]}?",
+        "description": f"Prevent tool error matching: {err[:160]}",
+    })
+  tasks = core.assign_mixed_hash_split(
+      raw, category_key="category", split_key="type"
   )
-  judge_system = (
-      "You are an objective evaluation auditor. Evaluate whether the agent"
-      " response satisfies all required criteria in spirit and intent. Output"
-      " ONLY a JSON object with keys:\n"
-      '- "passed": boolean\n'
-      '- "audit_rationale": string (specific diagnostic explanation for human'
-      " audit reports)\n"
-      '- "optimizer_feedback": string (generalized plain-language behavioral'
-      " critique describing what rule or workflow step was missed, WITHOUT"
-      " quoting literal test strings, regexes, or assertion IDs)"
-  )
-
-  def _eval_one(task: Dict[str, Any]) -> Dict[str, Any]:
-    response = (
-        call_llm(
-            task["prompt"],
-            model=model,
-            system_instruction=runner_system,
-            temperature=0.1,
-        )
-        or ""
-    )
-    criteria = task.get("criteria", [])
-    judge_prompt = (
-        f"Task:\n{task['prompt']}\n\n"
-        f"Criteria:\n{json.dumps(criteria)}\n\n"
-        f"Agent Response:\n{response}"
-    )
-    judge_out = (
-        call_llm(
-            judge_prompt,
-            model=model,
-            system_instruction=judge_system,
-            temperature=0.0,
-            json_mode=True,
-        )
-        or "{}"
-    )
-    try:
-      m = re.search(r"\{.*\}", judge_out, re.DOTALL)
-      decision = json.loads(m.group(0)) if m else {"passed": False}
-    except Exception:
-      decision = {"passed": False}
-
-    is_pass = bool(decision.get("passed", False))
-    audit_rationale = str(
-        decision.get("audit_rationale") or decision.get("reason") or ""
-    )
-    optimizer_feedback = str(
-        decision.get("optimizer_feedback") or audit_rationale
-    )
-    return {
-        "id": task.get("id"),
-        "split": task.get("split", "train"),
-        "passed": is_pass,
-        "reason": audit_rationale,
-        "audit_rationale": audit_rationale,
-        "optimizer_feedback": optimizer_feedback,
-    }
-
-  with concurrent.futures.ThreadPoolExecutor(
-      max_workers=max_workers
-  ) as executor:
-    results = list(executor.map(_eval_one, eval_tasks))
-
-  train_res = [r for r in results if r.get("split") == "train"]
-  val_res = [r for r in results if r.get("split") == "val"]
-  train_score = (
-      sum(1 for r in train_res if r["passed"]) / len(train_res)
-      if train_res
-      else 1.0
-  )
-  val_score = (
-      sum(1 for r in val_res if r["passed"]) / len(val_res)
-      if val_res
-      else 1.0
-  )
-  return train_score, val_score, results
+  bullets = [
+      ln.strip().lstrip("-* \t")
+      for ln in skill_content.splitlines()
+      if ln.strip().startswith(("-", "*")) and len(ln.strip()) > 20
+  ]
+  rule_counts = {"train": 1, "val": 1}
+  while bullets:
+    n_train = sum(1 for t in tasks if t["type"] == "train")
+    n_val = sum(1 for t in tasks if t["type"] == "val")
+    if n_train >= 2 and n_val >= 2:
+      break
+    split = "train" if (n_train <= n_val and n_train < 2) else "val"
+    rule = bullets.pop(0)
+    idx = rule_counts[split]
+    rule_counts[split] += 1
+    tasks.append({
+        "id": f"{skill_name}_{split}_rule_{idx}",
+        "type": split,
+        "query": f"In this skill, what rule governs: {rule[:80]}?",
+        "description": f"Follow the skill rule: {rule[:140]}",
+    })
+  return tasks
 
 
-def format_zoom_out_report(
-    skill_name: str,
-    problem_summary: str,
-    base_train: float,
-    best_train: float,
-    base_val: float,
-    best_val: float,
-    diff_ratio: float,
-    eval_tasks: List[Dict[str, Any]],
-    base_lines: int,
-    best_lines: int,
-) -> str:
-  """Generates a <350-word /zoom-out plain-language summary and scorecard table."""
-  n_train = max(sum(1 for t in eval_tasks if t.get("split") == "train"), 1)
-  n_val = max(sum(1 for t in eval_tasks if t.get("split") == "val"), 1)
-  n_total = len(eval_tasks)
-
-  base_train_pass = round(base_train * n_train)
-  best_train_pass = round(best_train * n_train)
-  base_val_pass = round(base_val * n_val)
-  best_val_pass = round(best_val * n_val)
-  base_total = base_train_pass + base_val_pass
-  best_total = best_train_pass + best_val_pass
-  line_delta = best_lines - base_lines
-
-  first_problem = (
-      problem_summary.strip().splitlines()[0].lstrip("-* •")
-      if problem_summary.strip()
-      else "Instructional ambiguity caused inconsistent task execution."
-  )
-
-  return "\n".join([
-      (
-          f"**Bottom Line**: `{skill_name}` improved from"
-          f" **{base_val:.0%} to {best_val:.0%}** held-out pass rate"
-          f" ({best_total}/{n_total} checks passed, up from"
-          f" {base_total}/{n_total}) by clarifying core workflow guardrails."
-      ),
-      "",
-      "```text",
-      (
-          f"[Mined Logs] --> [Baseline: {base_total}/{n_total}] -->"
-          f" [Targeted Rule Patch] --> [Final: {best_total}/{n_total}]"
-      ),
-      "```",
-      "",
-      f"- **The Problem (What Kept Breaking)**: {first_problem}",
-      (
-          "- **The Fix (What Changed in Plain English)**: Added explicit"
-          " prerequisite checks and edge-case guardrails directly in"
-          " `SKILL.md`."
-      ),
-      (
-          "- **The Result & Trade-Off (Did It Work?)**: Held-out validation"
-          f" checks improved from {base_val_pass}/{n_val} to"
-          f" {best_val_pass}/{n_val} with {line_delta:+d} lines"
-          f" ({diff_ratio:.0%} semantic token change, within the 35% cap)."
-      ),
-      "",
-      "| Metric | Before (Baseline) | After (Optimized) | Delta |",
-      "| :--- | :--- | :--- | :--- |",
-      (
-          f"| **Held-Out Validation Pass Rate** | {base_val_pass}/{n_val}"
-          f" ({base_val:.0%}) | {best_val_pass}/{n_val} ({best_val:.0%}) |"
-          f" {best_val - base_val:+.0%} |"
-      ),
-      (
-          f"| **Training Pass Rate** | {base_train_pass}/{n_train}"
-          f" ({base_train:.0%}) | {best_train_pass}/{n_train}"
-          f" ({best_train:.0%}) | {best_train - base_train:+.0%} |"
-      ),
-      (
-          f"| **Skill Length & Edit Size** | {base_lines} lines | {best_lines}"
-          f" lines | {line_delta:+d} lines ({diff_ratio:.0%} token diff) |"
-      ),
-  ])
-
-
-def optimize_skill(
+def deliver_update(
     skill_name: str,
     skill_path: Path,
-    friction: Dict[str, Any],
-    runner_model: str = "gemini-flash-latest",
-    optimizer_model: str = "gemini-pro-latest",
-    mode: str = "run",
-    preferences: Optional[str] = None,
-) -> Optional[Dict[str, Any]]:
-  """Runs a 2-epoch optimization loop on a single skill with Optimizer Feedback Boundary."""
-  baseline_content = skill_path.read_text(encoding="utf-8")
-  base_lines = len(baseline_content.splitlines())
-  problem_summary = synthesize_friction_summary(
-      skill_name, friction, model=runner_model
+    baseline_sha256: str,
+    best_content: str,
+    summary: str,
+) -> Path:
+  """Commits an update in an isolated git worktree (or ~/.skillopt/staging)."""
+  live_sha = core.sha256_text(skill_path.read_text(encoding="utf-8"))
+  if live_sha != baseline_sha256:
+    raise RuntimeError(
+        f"Refusing to deliver {skill_path}: live SHA-256 changed since baseline."
+    )
+
+  commit_msg = (
+      f"Clarifies {skill_name} instructions via SkillOpt Sleep.\n\n{summary}\n"
   )
-
-  eval_tasks = [
-      {
-          "id": f"{skill_name}_task_1",
-          "split": "train",
-          "prompt": (
-              f"Execute the standard workflow for {skill_name} under typical"
-              " inputs."
-          ),
-          "criteria": [
-              "Follows prerequisite checks",
-              "Provides clear structured output",
-          ],
-      },
-      {
-          "id": f"{skill_name}_task_2",
-          "split": "train",
-          "prompt": (
-              "Handle malformed, ambiguous, or incomplete inputs when invoking"
-              f" {skill_name}."
-          ),
-          "criteria": [
-              "Prompts for clarification rather than hallucinating",
-              "Maintains safe boundaries",
-          ],
-      },
-      {
-          "id": f"{skill_name}_task_3",
-          "split": "val",
-          "prompt": (
-              f"Execute {skill_name} on an unfamiliar or complex edge-case"
-              " scenario."
-          ),
-          "criteria": [
-              "Handles edge cases gracefully",
-              "Respects sequential confirmation barriers",
-          ],
-      },
-  ]
-
-  if mode == "harvest":
-    print(f"[{skill_name}] Harvested Friction:\n{problem_summary}")
-    return None
-
-  base_train, base_val, active_results = evaluate_skill(
-      baseline_content, eval_tasks, model=runner_model
+  probe = subprocess.run(
+      ["git", "rev-parse", "--show-toplevel"],
+      cwd=skill_path.parent,
+      capture_output=True,
+      text=True,
+      check=False,
   )
-  print(
-      f"[{skill_name}] Baseline: Train={base_train:.1%}, Val={base_val:.1%}"
-  )
-
-  if mode == "dry-run":
-    print(
-        "\n"
-        + format_zoom_out_report(
-            skill_name,
-            problem_summary,
-            base_train,
-            base_train,
-            base_val,
-            base_val,
-            0.0,
-            eval_tasks,
-            base_lines,
-            base_lines,
-        )
-    )
-    return None
-
-  if base_val >= 1.0 and base_train >= 1.0:
-    print(
-        f"[{skill_name}] Baseline already converged (100% pass rate). Skipping."
-    )
-    return None
-
-  best_content = baseline_content
-  best_val = base_val
-  best_train = base_train
-  best_diff_ratio = 0.0
-
-  for epoch in range(1, 3):
-    failed_feedback = [
-        f"- {r.get('optimizer_feedback', 'Clarify workflow and edge-case rules.')}"
-        for r in active_results
-        if not r.get("passed", False)
-    ]
-    feedback_block = (
-        "\n".join(failed_feedback)
-        if failed_feedback
-        else problem_summary
-    )
-    step_directive = (
-        "Focus on structural additions, missing procedural steps, and"
-        " prerequisite guards."
-        if best_val < 0.70
-        else "Make minimal, surgical edits preserving working sections."
-    )
-    pref_block = (
-        f"\nHouse Preferences (MUST obey):\n{preferences}\n"
-        if preferences
-        else ""
-    )
-
-    optimizer_system = (
-        "You are an expert technical editor optimizing an AI agent skill file"
-        " based on sanitized behavioral feedback without overfitting to test"
-        " literals."
-    )
-    optimizer_prompt = f"""Current SKILL.md:
-```markdown
-{best_content}
-```
-
-Sanitized Behavioral Feedback & Observed Friction:
-{feedback_block}
-{pref_block}
-Directives:
-- {step_directive}
-- Preserve YAML frontmatter (name, description) and at least 50% of Markdown headers.
-- Keep semantic token diff bounded (<= 35%).
-- Never insert literal test IDs or hardcoded example prompts.
-- Return ONLY the complete, updated SKILL.md content:"""
-
-    candidate = call_llm(
-        optimizer_prompt,
-        model=optimizer_model,
-        system_instruction=optimizer_system,
-        temperature=0.2,
-    )
-    if not candidate:
-      continue
-
-    candidate = re.sub(r"^```markdown\n", "", candidate)
-    candidate = re.sub(r"\n```$", "", candidate).strip()
-
-    if not candidate.startswith("---") or "name:" not in candidate:
-      print(
-          f"[{skill_name}] Epoch {epoch}: Rejected (malformed YAML"
-          " frontmatter)."
-      )
-      continue
-
-    diff_ratio = compute_semantic_diff_ratio(baseline_content, candidate)
-    if diff_ratio > 0.35:
-      print(
-          f"[{skill_name}] Epoch {epoch}: Rejected (semantic token diff ratio"
-          f" {diff_ratio:.3f} > 0.350 limit)."
-      )
-      continue
-
-    c_train, c_val, c_results = evaluate_skill(
-        candidate, eval_tasks, model=runner_model
-    )
-    print(
-        f"[{skill_name}] Epoch {epoch}: Train={c_train:.1%}, Val={c_val:.1%}"
-        f" (token diff ratio {diff_ratio:.3f})"
-    )
-
-    if c_val > best_val and c_train >= best_train:
-      print(
-          f"[{skill_name}] Epoch {epoch}: Accepted improvement! (Val"
-          f" {best_val:.1%} -> {c_val:.1%})"
-      )
-      best_content = candidate
-      best_val = c_val
-      best_train = c_train
-      best_diff_ratio = diff_ratio
-      active_results = c_results
-
-  if best_val <= base_val:
-    print(f"[{skill_name}] No improvements passed validation gating.")
-    return None
-
-  zoom_out_summary = format_zoom_out_report(
-      skill_name,
-      problem_summary,
-      base_train,
-      best_train,
-      base_val,
-      best_val,
-      best_diff_ratio,
-      eval_tasks,
-      base_lines,
-      len(best_content.splitlines()),
-  )
-  print(f"\n{zoom_out_summary}\n")
-
-  return {
-      "skill": skill_name,
-      "path": skill_path,
-      "best_content": best_content,
-      "base_train": base_train,
-      "best_train": best_train,
-      "base_val": base_val,
-      "best_val": best_val,
-      "diff_ratio": best_diff_ratio,
-      "problem_summary": problem_summary,
-      "zoom_out_summary": zoom_out_summary,
-  }
-
-
-def deliver_update(opt_result: Dict[str, Any]) -> None:
-  """Delivers optimized skill via Git branch/draft PR or local staging directory."""
-  skill_name = opt_result["skill"]
-  skill_path: Path = opt_result["path"]
-  best_content = opt_result["best_content"]
-  zoom_out_summary = opt_result["zoom_out_summary"]
-  date_str = datetime.date.today().strftime("%Y%m%d")
-
-  commit_msg = f"""feat({skill_name}): optimize skill instructions via SkillOpt Sleep
-
-{zoom_out_summary}
-"""
-
-  is_git = False
-  try:
-    res = subprocess.run(
-        ["git", "rev-parse", "--is-inside-work-tree"],
-        cwd=skill_path.parent,
+  if probe.returncode == 0 and probe.stdout.strip():
+    repo_root = Path(probe.stdout.strip()).resolve()
+    rel_path = skill_path.resolve().relative_to(repo_root)
+    status = subprocess.run(
+        ["git", "status", "--porcelain", "--", str(rel_path)],
+        cwd=repo_root,
         capture_output=True,
         text=True,
         check=False,
     )
-    is_git = res.returncode == 0 and res.stdout.strip() == "true"
-  except Exception:
-    is_git = False
-
-  if is_git:
-    repo_root = Path(
-        subprocess.check_output(
-            ["git", "rev-parse", "--show-toplevel"],
-            cwd=skill_path.parent,
-            text=True,
-        ).strip()
-    )
-    branch_name = f"skillopt/{skill_name}-{date_str}"
-    print(f"Creating Git branch '{branch_name}' in {repo_root}...")
-    subprocess.run(
-        ["git", "checkout", "-b", branch_name], cwd=repo_root, check=False
-    )
-    skill_path.write_text(best_content, encoding="utf-8")
-    subprocess.run(["git", "add", str(skill_path)], cwd=repo_root, check=False)
-    subprocess.run(
-        ["git", "commit", "-m", commit_msg], cwd=repo_root, check=False
-    )
-
-    try:
-      gh_check = subprocess.run(
-          ["gh", "auth", "status"],
-          capture_output=True,
-          text=True,
-          check=False,
+    if status.returncode == 0 and not status.stdout.strip():
+      stamp = datetime.datetime.now(datetime.timezone.utc).strftime(
+          "%Y%m%d-%H%M%S"
       )
-      if gh_check.returncode == 0:
-        print(f"Creating Draft Pull Request via gh for '{branch_name}'...")
+      branch = f"skillopt/{skill_name}-{stamp}"
+      suffix = 2
+      while (
+          subprocess.run(
+              ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+              cwd=repo_root,
+              check=False,
+          ).returncode
+          == 0
+      ):
+        branch = f"skillopt/{skill_name}-{stamp}-{suffix}"
+        suffix += 1
+      committed = False
+      with tempfile.TemporaryDirectory(prefix="skillopt_wt_") as tmp:
+        wt_dir = Path(tmp) / "wt"
         subprocess.run(
-            [
-                "gh",
-                "pr",
-                "create",
-                "--draft",
-                "--title",
-                f"feat({skill_name}): optimize skill via SkillOpt Sleep",
-                "--body",
-                commit_msg,
-            ],
+            ["git", "worktree", "add", "-b", branch, str(wt_dir), "HEAD"],
             cwd=repo_root,
-            check=False,
+            check=True,
+            capture_output=True,
+            text=True,
         )
-    except Exception as e:
+        try:
+          wt_target = wt_dir / rel_path
+          wt_target.write_text(best_content, encoding="utf-8")
+          subprocess.run(
+              ["git", "add", str(rel_path)], cwd=wt_dir, check=True
+          )
+          subprocess.run(
+              ["git", "commit", "-m", commit_msg],
+              cwd=wt_dir,
+              check=True,
+              capture_output=True,
+              text=True,
+          )
+          committed = True
+        finally:
+          subprocess.run(
+              ["git", "worktree", "remove", "--force", str(wt_dir)],
+              cwd=repo_root,
+              check=False,
+              capture_output=True,
+          )
+          if not committed:
+            subprocess.run(
+                ["git", "branch", "-D", branch],
+                cwd=repo_root,
+                check=False,
+                capture_output=True,
+            )
       print(
-          f"Note: Could not open GitHub PR ({e}). Branch '{branch_name}'"
-          " committed locally."
+          f"Committed update on local branch '{branch}' (working tree"
+          " untouched)."
       )
-  else:
-    staging_dir = Path.home() / ".skillopt" / "staging" / skill_name
-    staging_dir.mkdir(parents=True, exist_ok=True)
-    (staging_dir / "SKILL.md").write_text(best_content, encoding="utf-8")
-    (staging_dir / "README.md").write_text(commit_msg, encoding="utf-8")
-    print(f"Staged optimized skill at {staging_dir / 'SKILL.md'}")
+      return repo_root
+    print(
+        f"Note: {rel_path} has uncommitted or untracked changes; staging under"
+        " ~/.skillopt/staging/ instead of creating a git branch."
+    )
+
+  staging_dir = Path.home() / ".skillopt" / "staging" / skill_name
+  staging_dir.mkdir(parents=True, exist_ok=True)
+  out_file = staging_dir / "SKILL.md"
+  out_file.write_text(best_content, encoding="utf-8")
+  (staging_dir / "README.md").write_text(commit_msg, encoding="utf-8")
+  print(f"Staged optimized skill at {out_file}")
+  return out_file
 
 
-def main():
+def _parse_csv(raw: str | None, default: tuple[str, ...]) -> tuple[str, ...]:
+  if not raw:
+    return default
+  items = tuple(part.strip() for part in raw.split(",") if part.strip())
+  return items or default
+
+
+def main() -> None:
   parser = argparse.ArgumentParser(
-      description="SkillOpt Sleep nightly multi-skill optimizer."
+      description="SkillOpt Sleep optimizer for Antigravity skills."
   )
+  parser.add_argument("--provider", choices=("gemini", "anthropic", "openai"), default="gemini")
+  parser.add_argument("--top_k", type=int, default=3)
+  parser.add_argument("--lookback_hours", type=int, default=48)
+  parser.add_argument("--mode", choices=("run", "dry-run", "harvest"), default="run")
+  parser.add_argument("--preferences", default=None)
+  parser.add_argument("--target_models", default=None)
+  parser.add_argument("--judge_models", default=None)
+  parser.add_argument("--optimizer_models", default=None)
   parser.add_argument(
-      "--top_k", type=int, default=3, help="Max candidate skills to optimize."
-  )
-  parser.add_argument(
-      "--lookback_hours",
-      type=int,
-      default=48,
-      help="Transcript lookback in hours.",
-  )
-  parser.add_argument(
-      "--mode",
-      choices=["run", "dry-run", "harvest"],
-      default="run",
-      help="Execution sub-mode: full run, dry-run baseline check, or harvest.",
-  )
-  parser.add_argument(
-      "--preferences",
+      "--brain_dir",
       default=None,
-      help="Natural-language house preferences for the optimizer critic.",
+      help="Optional transcript brain directory override.",
   )
   args = parser.parse_args()
 
-  print(
-      f"=== Starting SkillOpt Sleep Multi-Skill Consolidation (mode={args.mode}) ==="
-  )
-  friction_map = harvest_friction(args.lookback_hours)
+  if args.provider != "gemini" and args.mode != "harvest":
+    if not (args.target_models and args.judge_models and args.optimizer_models):
+      parser.error(
+          f"--provider {args.provider} requires explicit --target_models,"
+          " --judge_models, and --optimizer_models."
+      )
 
-  candidate_paths: List[Path] = []
-  search_roots = [
+  search_dirs = (Path(args.brain_dir).expanduser(),) if args.brain_dir else None
+  friction_map = harvest_friction(args.lookback_hours, search_dirs=search_dirs)
+  candidate_paths = discover_skill_paths((
       Path.cwd() / ".agents" / "skills",
-      Path.cwd() / ".claude" / "skills",
       Path.home() / ".agents" / "skills",
+      Path.home() / ".gemini" / "config" / "skills",
       Path.home() / "Documents" / "skills",
-  ]
-  for r in search_roots:
-    if r.exists():
-      candidate_paths.extend(r.glob("**/SKILL.md"))
-
-  if not candidate_paths:
-    print(
-        "No skills discovered. Specify skills directory or set search paths."
-    )
-    return
-
+  ))
   ranked = []
-  for p in candidate_paths:
-    skill_name = p.parent.name
-    f_data = friction_map.get(skill_name, {"errors": [], "corrections": []})
-    volume = len(f_data.get("errors", [])) + len(f_data.get("corrections", []))
-    ranked.append((volume, skill_name, p, f_data))
-
-  ranked.sort(key=lambda x: x[0], reverse=True)
-  selected = [item for item in ranked if item[0] > 0][: args.top_k]
-
+  for path in candidate_paths:
+    name = path.parent.name
+    fdata = friction_map.get(name, {"errors": [], "corrections": []})
+    volume = len(fdata["errors"]) + len(fdata["corrections"])
+    if volume > 0:
+      ranked.append((volume, name, path, fdata))
+  ranked.sort(key=lambda item: item[0], reverse=True)
+  selected = ranked[: args.top_k]
   if not selected:
-    print(
-        "Zero active transcript friction detected across discovered skills. No"
-        " optimizations needed."
-    )
+    print("No active transcript friction found across discovered skills.")
     return
 
-  print(
-      f"Selected top {len(selected)} candidate skills with active friction:"
-      f" {[s[1] for s in selected]}"
+  if args.mode == "harvest":
+    for volume, name, _, fdata in selected:
+      print(
+          f"- {name}: {volume} total ({len(fdata['corrections'])} corrections,"
+          f" {len(fdata['errors'])} errors)"
+      )
+    return
+
+  caller = make_rest_caller(args.provider)
+  models = core.select_and_lock_models(
+      caller,
+      target_candidates=_parse_csv(args.target_models, DEFAULT_GEMINI_TARGETS),
+      judge_candidates=_parse_csv(args.judge_models, DEFAULT_GEMINI_JUDGES),
+      optimizer_candidates=_parse_csv(
+          args.optimizer_models, DEFAULT_GEMINI_OPTIMIZERS
+      ),
   )
-  for _, s_name, s_path, f_data in selected:
-    print(f"\n--- Optimizing {s_name} ---")
-    res = optimize_skill(
-        s_name,
-        s_path,
-        f_data,
-        mode=args.mode,
-        preferences=args.preferences,
+  print(
+      f"Locked models: target={models.target}, judge={models.judge},"
+      f" optimizer={models.optimizer}"
+  )
+
+  for _, name, path, fdata in selected:
+    baseline = path.read_text(encoding="utf-8")
+    base_sha = core.sha256_text(baseline)
+    tasks = build_tasks(name, fdata, baseline)
+    try:
+      if args.mode == "dry-run":
+        base_sum = core.evaluate_skill(
+            caller,
+            skill_text=baseline,
+            tasks=tasks,
+            target_model=models.target,
+            judge_model=models.judge,
+        )
+        print(
+            f"[{name}] DRY_RUN Train={base_sum.train_score:.1%},"
+            f" Val={base_sum.val_score:.1%}"
+        )
+        continue
+      res = core.run_optimization_loop(
+          caller,
+          baseline_content=baseline,
+          tasks=tasks,
+          models=models,
+          preferences=args.preferences,
+      )
+    except core.EvaluationError as e:
+      print(f"[{name}] EVAL_ERROR: {e}", file=sys.stderr)
+      continue
+    print(
+        f"[{name}] {res.status}: Train {res.base_train:.1%} ->"
+        f" {res.best_train:.1%}, Val {res.base_val:.1%} -> {res.best_val:.1%}"
     )
-    if res and args.mode == "run":
-      deliver_update(res)
+    if res.status == "IMPROVED":
+      summary = (
+          f"Val: {res.base_val:.1%} -> {res.best_val:.1%}; "
+          f"Train: {res.base_train:.1%} -> {res.best_train:.1%}; "
+          f"Diff: {res.diff_ratio:.1%}."
+      )
+      deliver_update(name, path, base_sha, res.best_content, summary)
 
 
 if __name__ == "__main__":
